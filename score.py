@@ -1,0 +1,133 @@
+"""Score finished sampling jobs: generative perplexity, entropy, MAUVE.
+
+Follows the official remdm main.py / diffusion.py evaluation:
+* text = GPT-2 decode of all 1,024 tokens (including <|endoftext|>)
+* entropy = unigram entropy (nats) of each sample's token ids, averaged
+* Gen PPL = corpus-level perplexity under GPT-2 Large, texts re-tokenized and
+  truncated to 1,024; counts non-EOS tokens plus the first EOS
+* MAUVE = mauve.compute_mauve with default settings (GPT-2 Large features,
+  max_text_length 1024) against the same number of random OWT validation
+  blocks. We repeat the k-means step with several seeds and report mean/std.
+
+GPT-2 Large features are cached per job, so rescoring is cheap.
+
+  python score.py                 # every job with at least --min shards
+  python score.py --jobs mdlm_T1024 remdm-loop_T1024_eta0.02
+"""
+import argparse
+import csv
+import json
+
+import numpy as np
+import torch
+
+import jobs
+from sample import out_dir, shard_path
+
+N_HUMAN = 5000
+MAUVE_SEEDS = (25, 26, 27)  # 25 is the mauve default
+
+
+def load_job(job):
+    toks, nfe = [], []
+    for s in range(jobs.n_shards(job)):
+        p = shard_path(job, s)
+        if p.exists():
+            d = torch.load(p, weights_only=False)
+            toks.append(d["tokens"])
+            nfe.append(d["nfe"])
+    if not toks:
+        return None, None
+    return torch.cat(toks), torch.cat(nfe)
+
+
+def entropies(tokens):
+    out = []
+    for row in tokens:
+        counts = torch.unique(row, return_counts=True)[1].float()
+        out.append(torch.special.entr(counts / counts.sum()).sum().item())
+    return out
+
+
+@torch.no_grad()
+def gen_ppl(texts, model, tok, batch_size=8):
+    eos = tok.eos_token_id
+    enc = [tok(t, truncation=True, max_length=1024)["input_ids"] for t in texts]
+    order = sorted(range(len(enc)), key=lambda i: len(enc[i]))
+    nll_sum, count = 0.0, 0
+    for s in range(0, len(order), batch_size):
+        group = [enc[i] for i in order[s: s + batch_size]]
+        for L in sorted(set(map(len, group))):  # equal lengths only: no padding
+            x = torch.tensor([g for g in group if len(g) == L], device="cuda")
+            logits = model(x).logits.float()
+            nll = torch.nn.functional.cross_entropy(
+                logits[:, :-1].transpose(1, 2), x[:, 1:], reduction="none")
+            first_eos = (x == eos).cumsum(-1) == 1
+            mask = (first_eos | (x != eos))[:, 1:]
+            nll_sum += (nll * mask).sum().item()
+            count += mask.sum().item()
+    return float(np.exp(nll_sum / count))
+
+
+def features(texts, name):
+    """GPT-2 Large MAUVE features, cached on disk."""
+    from mauve.compute_mauve import get_features_from_input
+    path = out_dir() / "scores" / "features" / f"{name}.npy"
+    if path.exists():
+        cached = np.load(path)
+        if len(cached) >= len(texts):
+            return cached[: len(texts)]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    feats = get_features_from_input(None, None, texts, "gpt2-large", 1024, 0, name, batch_size=8)
+    np.save(path, feats)
+    return feats
+
+
+def human_texts(tok):
+    data = np.load(out_dir() / "data" / "owt_valid_1024.npy", mmap_mode="r")
+    idx = np.random.default_rng(1).choice(len(data), N_HUMAN, replace=False)
+    return tok.batch_decode(data[np.sort(idx)].astype(np.int64))
+
+
+def main():
+    import mauve
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--jobs", nargs="*")
+    ap.add_argument("--min", type=int, default=25, help="minimum shards (25 = 1,000 samples)")
+    args = ap.parse_args()
+
+    tok = AutoTokenizer.from_pretrained("gpt2")
+    human = human_texts(tok)
+    p_feats = features(human, "human_owt_valid")
+    eval_model = AutoModelForCausalLM.from_pretrained("gpt2-large").cuda().eval()
+
+    rows = []
+    for job in args.jobs or jobs.JOBS:
+        tokens, nfe = load_job(job)
+        if tokens is None or len(tokens) < args.min * jobs.SHARD:
+            continue
+        n = len(tokens)
+        texts = tok.batch_decode(tokens.long())
+        ent = entropies(tokens)
+        ppl = gen_ppl(texts, eval_model, tok)
+        q_feats = features(texts, f"{job}_n{n}")
+        scores = [mauve.compute_mauve(p_features=p_feats[:n], q_features=q_feats, seed=s).mauve
+                  for s in MAUVE_SEEDS]
+        row = {"job": job, "n": n, "nfe": float(nfe.float().mean()), "entropy": float(np.mean(ent)),
+               "gen_ppl": ppl, "mauve": float(np.mean(scores)), "mauve_std": float(np.std(scores)),
+               "mauve_seeds": scores}
+        rows.append(row)
+        print(json.dumps(row), flush=True)
+
+    dst = out_dir() / "scores" / "summary.csv"
+    with open(dst, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    print("wrote", dst)
+
+
+if __name__ == "__main__":
+    main()
