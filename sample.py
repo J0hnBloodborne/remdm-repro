@@ -9,6 +9,7 @@ storage, give each machine a different --worker k/n; later copy all
   python sample.py                       # all tasks, priority order
   python sample.py --worker 1/3          # every third task, offset 1
   python sample.py --only mdlm_T1024     # one job
+  python sample.py --skip ar             # leave a job to another device
   python sample.py --max-minutes 690     # stop before a 12 h session limit
   python sample.py --status              # progress per job
 """
@@ -102,6 +103,7 @@ def main():
     ap.add_argument("--no-supervise", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--worker", default="0/1", help="k/n: take task i when i %% n == k")
     ap.add_argument("--only", nargs="*", help="restrict to these jobs")
+    ap.add_argument("--skip", nargs="*", default=[], help="leave these jobs to another device")
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--max-minutes", type=float, default=float("inf"))
     ap.add_argument("--status", action="store_true")
@@ -112,7 +114,7 @@ def main():
     k, n = map(int, args.worker.split("/"))
     device = "cuda"
     todo = [(j, s) for i, (j, s) in enumerate(jobs.tasks())
-            if i % n == k and (not args.only or j in args.only)]
+            if i % n == k and (not args.only or j in args.only) and j not in args.skip]
     deadline = time.time() + args.max_minutes * 60
     models, last = {}, None
     for job, shard in todo:
