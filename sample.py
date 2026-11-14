@@ -119,12 +119,16 @@ def main():
     models, last = {}, None
     for job, shard in todo:
         path = shard_path(job, shard)
-        if path.exists() or claimed(path):
+        if path.exists():
             continue
         if last is not None and time.time() + 1.2 * last > deadline:
             print("stopping before the time limit")
             break
-        claim(path)
+        if not claim(path):
+            continue
+        if path.exists():  # another worker finished it after our first check
+            path.with_suffix(".claim").unlink(missing_ok=True)
+            continue
         last = run_shard(models, job, shard, args.batch_size, device)
         path.with_suffix(".claim").unlink(missing_ok=True)
         print(f"{job} shard {shard} done in {last / 60:.1f} min", flush=True)
@@ -134,15 +138,29 @@ def main():
 CLAIM_HOURS = 2  # a claim older than this is treated as abandoned
 
 
-def claimed(path):
-    """True if another worker on shared storage is running this shard."""
-    c = path.with_suffix(".claim")
-    return c.exists() and time.time() - c.stat().st_mtime < CLAIM_HOURS * 3600
-
-
 def claim(path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.with_suffix(".claim").write_text(socket.gethostname())
+    """Reserve a shard. Returns True if this worker now owns it.
+
+    The claim file is created with O_EXCL, so of several workers that race
+    for one shard only one succeeds. A stale claim is first renamed to a
+    name unique to this worker; the rename succeeds for one worker only.
+    """
+    c = path.with_suffix(".claim")
+    c.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if time.time() - c.stat().st_mtime >= CLAIM_HOURS * 3600:
+            stale = c.with_name(f"{c.name}.{socket.gethostname()}.{os.getpid()}.stale")
+            os.rename(c, stale)
+            stale.unlink()
+    except FileNotFoundError:  # no claim, or another worker removed the stale one first
+        pass
+    try:
+        fd = os.open(c, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w") as f:
+        f.write(f"{socket.gethostname()} {os.getpid()}")
+    return True
 
 
 if __name__ == "__main__":
