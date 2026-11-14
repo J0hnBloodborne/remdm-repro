@@ -50,7 +50,7 @@ def entropies(tokens):
 
 
 @torch.no_grad()
-def gen_ppl(texts, model, tok, batch_size=8):
+def gen_ppl(texts, model, tok, batch_size=2):
     eos = tok.eos_token_id
     enc = [tok(t, truncation=True, max_length=1024)["input_ids"] for t in texts]
     order = sorted(range(len(enc)), key=lambda i: len(enc[i]))
@@ -78,14 +78,14 @@ def features(texts, name):
         if len(cached) >= len(texts):
             return cached[: len(texts)]
     path.parent.mkdir(parents=True, exist_ok=True)
-    feats = get_features_from_input(None, None, texts, "gpt2-large", 1024, 0, name, batch_size=8)
+    feats = get_features_from_input(None, None, texts, "gpt2-large", 1024, 0, name, batch_size=4)
     np.save(path, feats)
     return feats
 
 
-def human_texts(tok):
+def human_texts(tok, n):
     data = np.load(out_dir() / "data" / "owt_valid_1024.npy", mmap_mode="r")
-    idx = np.random.default_rng(1).choice(len(data), N_HUMAN, replace=False)
+    idx = np.random.default_rng(1).choice(len(data), N_HUMAN, replace=False)[:n]
     return tok.batch_decode(data[np.sort(idx)].astype(np.int64))
 
 
@@ -96,11 +96,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--jobs", nargs="*")
     ap.add_argument("--min", type=int, default=25, help="minimum shards (25 = 1,000 samples)")
+    ap.add_argument("--human", type=int, default=N_HUMAN, help="reference texts (pipeline tests only)")
     args = ap.parse_args()
 
     tok = AutoTokenizer.from_pretrained("gpt2")
-    human = human_texts(tok)
-    p_feats = features(human, "human_owt_valid")
+    human = human_texts(tok, args.human)
+    p_feats = features(human, f"human_owt_valid_n{len(human)}")
     eval_model = AutoModelForCausalLM.from_pretrained("gpt2-large").cuda().eval()
 
     rows = []
@@ -112,7 +113,8 @@ def main():
         texts = tok.batch_decode(tokens.long())
         ent = entropies(tokens)
         ppl = gen_ppl(texts, eval_model, tok)
-        q_feats = features(texts, f"{job}_n{n}")
+        n = min(n, len(p_feats))
+        q_feats = features(texts[:n], f"{job}_n{n}")
         scores = [mauve.compute_mauve(p_features=p_feats[:n], q_features=q_feats, seed=s).mauve
                   for s in MAUVE_SEEDS]
         row = {"job": job, "n": n, "nfe": float(nfe.float().mean()), "entropy": float(np.mean(ent)),
