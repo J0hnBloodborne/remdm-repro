@@ -81,8 +81,25 @@ def run_shard(models, job, shard, batch_size, device):
     return time.time() - t0
 
 
+def supervise(argv, max_restarts=50):
+    """Rerun the worker in a fresh process if it crashes (a CUDA fault kills
+    the context; only the shard in progress is lost)."""
+    import subprocess
+    import sys
+    for attempt in range(max_restarts + 1):
+        code = subprocess.call([sys.executable, __file__, "--no-supervise", *argv])
+        if code == 0:
+            return
+        print(f"worker exited with code {code}; restart {attempt + 1}/{max_restarts}", flush=True)
+        time.sleep(10)
+
+
 def main():
+    import sys
+    if "--no-supervise" not in sys.argv and "--status" not in sys.argv:
+        return supervise(sys.argv[1:])
     ap = argparse.ArgumentParser()
+    ap.add_argument("--no-supervise", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--worker", default="0/1", help="k/n: take task i when i %% n == k")
     ap.add_argument("--only", nargs="*", help="restrict to these jobs")
     ap.add_argument("--batch-size", type=int, default=8)
