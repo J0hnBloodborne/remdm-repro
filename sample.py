@@ -46,6 +46,10 @@ def ar_ckpt_path():
     return path
 
 
+def log(msg):
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {msg}", flush=True)
+
+
 def status():
     for name in jobs.JOBS:
         done = sum(shard_path(name, s).exists() for s in range(jobs.n_shards(name)))
@@ -91,7 +95,7 @@ def supervise(argv, max_restarts=50):
         code = subprocess.call([sys.executable, __file__, "--no-supervise", *argv])
         if code == 0:
             return
-        print(f"worker exited with code {code}; restart {attempt + 1}/{max_restarts}", flush=True)
+        log(f"worker exited with code {code}; restart {attempt + 1}/{max_restarts}")
         time.sleep(10)
 
 
@@ -117,12 +121,13 @@ def main():
             if i % n == k and (not args.only or j in args.only) and j not in args.skip]
     deadline = time.time() + args.max_minutes * 60
     models, last = {}, None
+    log(f"worker started on {torch.cuda.get_device_name()}, {len(todo)} tasks in queue")
     for job, shard in todo:
         path = shard_path(job, shard)
         if path.exists():
             continue
         if last is not None and time.time() + 1.2 * last > deadline:
-            print("stopping before the time limit")
+            log("stopping before the time limit")
             break
         if not claim(path):
             continue
@@ -131,7 +136,7 @@ def main():
             continue
         last = run_shard(models, job, shard, args.batch_size, device)
         path.with_suffix(".claim").unlink(missing_ok=True)
-        print(f"{job} shard {shard} done in {last / 60:.1f} min", flush=True)
+        log(f"{job} shard {shard} done in {last / 60:.1f} min")
     status()
 
 
