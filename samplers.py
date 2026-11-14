@@ -1,0 +1,185 @@
+"""MDLM and ReMDM samplers (unconditional generation).
+
+Distributionally equivalent to the official `_ddpm_caching_update` in
+kuleshov-group/remdm, but cheaper:
+
+* Each step first draws which positions change (unmask / remask). These
+  probabilities do not depend on the network.
+* Words are drawn only at positions that unmask, with nucleus filtering and
+  float64 categorical sampling (official `_sample_categorical`).
+* A row runs the network only when it has positions to unmask and its tokens
+  changed since its last forward pass. In the official code the network
+  output matters only at positions that unmask (SUBS makes it one-hot
+  elsewhere), so skipping the other passes does not change the distribution.
+  `nfe` counts the passes actually run, per sequence.
+"""
+from dataclasses import dataclass
+
+import torch
+
+from model import MASK_ID
+
+
+@dataclass(frozen=True)
+class SamplerConfig:
+    sampler: str            # mdlm | remdm-cap | remdm-rescale | remdm-conf | remdm-loop | fb
+    steps: int              # T
+    nucleus_p: float = 0.9
+    eta: float = 0.0
+    t_on: float = 0.55
+    t_off: float = 0.05
+    alpha_on: float = 0.9
+    length: int = 1024
+    precision: str = "fp64"  # fp64 | fp32 (Zheng et al. precision check)
+
+
+SAMPLERS = ("mdlm", "remdm-cap", "remdm-rescale", "remdm-conf", "remdm-loop", "fb")
+EPS_T = 1e-5  # official sampling time grid: linspace(1, 1e-5, T + 1)
+
+
+def step_probs(cfg, t, dt):
+    """Change probabilities for one step from t to t - dt.
+
+    Returns (p_unmask, sigma): p_unmask applies to masked positions, sigma is
+    the remask probability for unmasked positions. sigma is None for
+    remdm-conf, which sets it per position from stored confidences; its
+    sigma_max is returned in its place as a float with a flag.
+    """
+    if cfg.sampler == "remdm-loop":
+        if t > cfg.t_on:      # phase 1: MDLM draft down to alpha_on
+            mc_t = 1 - (1 - t) * cfg.alpha_on / (1 - cfg.t_on)
+            mc_s = 1 - (1 - t + dt) * cfg.alpha_on / (1 - cfg.t_on)
+            return (mc_t - mc_s) / mc_t, 0.0
+        if t <= cfg.t_off:    # phase 3: MDLM finish
+            mc_t = t * (1 - cfg.alpha_on) / cfg.t_off
+            mc_s = (t - dt) * (1 - cfg.alpha_on) / cfg.t_off
+            return (mc_t - mc_s) / mc_t, 0.0
+        a, sigma = cfg.alpha_on, cfg.eta   # phase 2: constant alpha, remask
+        return sigma * a / (1 - a), sigma
+
+    alpha_t, alpha_s = 1 - t, 1 - (t - dt)
+    if cfg.sampler == "mdlm":
+        mc_t, mc_s = t, t - dt
+        return (mc_t - mc_s) / mc_t, 0.0
+    if cfg.sampler == "remdm-cap":
+        sigma = min(cfg.eta, (1 - alpha_s) / alpha_t) if alpha_t > 0 else cfg.eta
+    elif cfg.sampler == "remdm-rescale":
+        sigma = cfg.eta * (min(1.0, (1 - alpha_s) / alpha_t) if alpha_t > 0 else 1.0)
+    elif cfg.sampler == "fb":
+        sigma = (alpha_s - alpha_t) / alpha_t if alpha_t > 0 else 1.0
+    elif cfg.sampler == "remdm-conf":
+        sigma = 0.0  # masked positions have eta = 0 in the official code
+    else:
+        raise ValueError(cfg.sampler)
+    return (alpha_s - (1 - sigma) * alpha_t) / (1 - alpha_t), sigma
+
+
+def conf_sigma_max(t, dt):
+    alpha_t, alpha_s = 1 - t, 1 - (t - dt)
+    return min(1.0, (1 - alpha_s) / alpha_t) if alpha_t > 0 else 1.0
+
+
+def nucleus_sample(logits, p, precision, generator, mask_id=MASK_ID):
+    """Draw one token per row of logits (n, V). Returns (tokens, prob of token).
+
+    SUBS: [MASK] gets no mass. Nucleus filtering as the official code
+    (keep sorted tokens while cumulative prob <= p, always keep the top one).
+    """
+    dtype = torch.float64 if precision == "fp64" else torch.float32
+    logits = logits.clone()
+    logits[:, mask_id] = -float("inf")
+    probs = torch.softmax(logits.to(dtype), dim=-1)
+    if p < 1:
+        sp, si = torch.sort(probs, descending=True, dim=-1)
+        keep = sp.cumsum(-1) <= p
+        keep[:, 0] = True
+        sp = sp * keep
+        sp = sp / sp.sum(-1, keepdim=True)
+        probs = torch.zeros_like(probs).scatter_(-1, si, sp)
+    # official _sample_categorical: argmax(probs / Exp(1)) with 1e-10 guards
+    u = torch.rand(probs.shape, device=probs.device, dtype=dtype, generator=generator)
+    tok = (probs / (1e-10 - (u + 1e-10).log())).argmax(-1)
+    return tok, probs.gather(-1, tok[:, None]).squeeze(-1)
+
+
+@torch.no_grad()
+def sample(model, cfg, batch_size, generator, device="cuda", mask_id=MASK_ID, trace=None):
+    """Generate batch_size sequences. Returns (tokens (B, L) int64, nfe (B,)).
+
+    trace: optional list; receives (t - dt, masked fraction) after each step.
+    """
+    B, L, T = batch_size, cfg.length, cfg.steps
+    x = torch.full((B, L), mask_id, dtype=torch.long, device=device)
+    hidden = None                       # cached final hidden states (B, L, dim)
+    fresh = torch.zeros(B, dtype=torch.bool, device=device)  # cache valid for row
+    nfe = torch.zeros(B, dtype=torch.long, device=device)
+    conf = torch.full((B, L), -float("inf"), device=device)  # remdm-conf: -p(token)
+    dt = (1 - EPS_T) / T
+    rdtype = torch.float64
+
+    def ensure_hidden(rows):
+        nonlocal hidden
+        need = rows & ~fresh
+        if need.any():
+            idx = need.nonzero().squeeze(-1)
+            h = model.hidden(x[idx])
+            if hidden is None:
+                hidden = torch.empty((B, L, h.shape[-1]), dtype=h.dtype, device=device)
+            hidden[idx] = h
+            fresh[idx] = True
+            nfe[idx] += 1
+
+    # float32 grid, as the official code, so loop phase boundaries match
+    for t in torch.linspace(1, EPS_T, T + 1, dtype=torch.float32)[:-1].tolist():
+        p_unmask, sigma = step_probs(cfg, t, dt)
+        masked = x == mask_id
+        u = torch.rand((B, L), device=device, dtype=rdtype, generator=generator)
+        if cfg.sampler == "remdm-conf":
+            eta = torch.softmax(conf, dim=-1)       # conf = -inf at masked positions
+            eta = torch.where(masked, 0.0, eta)
+            sig = eta * conf_sigma_max(t, dt)
+            remask = ~masked & (u < sig)
+        else:
+            remask = ~masked & (u < sigma)
+        unmask = masked & (u < p_unmask)
+
+        rows = unmask.any(-1)
+        if rows.any():
+            ensure_hidden(rows)
+            bi, li = unmask.nonzero(as_tuple=True)
+            logits = model.logits(hidden[bi, li])
+            tok, ptok = nucleus_sample(logits, cfg.nucleus_p, cfg.precision, generator, mask_id)
+            x[bi, li] = tok
+            conf[bi, li] = -ptok.float()
+        x[remask] = mask_id
+        conf[remask] = -float("inf")
+        changed = unmask.any(-1) | remask.any(-1)
+        fresh &= ~changed
+        if trace is not None:
+            trace.append((t - dt, (x == mask_id).float().mean().item()))
+
+    # official noise_removal: greedy fill of any positions still masked
+    masked = x == mask_id
+    rows = masked.any(-1)
+    if rows.any():
+        ensure_hidden(rows)
+        bi, li = masked.nonzero(as_tuple=True)
+        logits = model.logits(hidden[bi, li])
+        logits[:, mask_id] = -float("inf")
+        x[bi, li] = logits.argmax(-1)
+    return x, nfe
+
+
+@torch.no_grad()
+def sample_ar(model, batch_size, generator, nucleus_p=0.9, length=1024, device="cuda",
+              bos_id=50256, mask_id=MASK_ID):
+    """Official _ar_sampler: BOS, 1022 sampled tokens, BOS. No KV cache."""
+    x = torch.zeros((batch_size, length), dtype=torch.long, device=device)
+    x[:, 0] = bos_id
+    for i in range(length - 2):
+        logits = model(x[:, : i + 1])[:, -1]
+        logits[:, mask_id] = -1000.0
+        tok, _ = nucleus_sample(logits, nucleus_p, "fp64", generator, mask_id)
+        x[:, i + 1] = tok
+    x[:, length - 1] = bos_id
+    return x
