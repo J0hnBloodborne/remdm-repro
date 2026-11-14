@@ -208,13 +208,39 @@ def load_mdlm_owt(device="cuda"):
     return model.to(device).eval()
 
 
+class _Stub:
+    def __init__(self, *a, **k):
+        pass
+
+    def __setstate__(self, state):
+        pass
+
+
+class _LenientUnpickler(__import__("pickle").Unpickler):
+    """Lightning checkpoints pickle hyperparameters (omegaconf, a transformers
+    tokenizer). Classes that no longer import are replaced by a stub; only
+    the tensors are used."""
+
+    def find_class(self, module, name):
+        try:
+            return super().find_class(module, name)
+        except (ModuleNotFoundError, AttributeError):
+            return _Stub
+
+
+class _lenient_pickle:
+    Unpickler = _LenientUnpickler
+    load = staticmethod(__import__("pickle").load)
+    __name__ = "pickle"
+
+
 def load_lightning_ckpt(path, causal, device="cuda"):
     """Official Lightning checkpoint (ar.ckpt or mdlm.ckpt), with EMA weights.
 
     The official sampler copies the EMA shadow parameters into the backbone
     before sampling, so we do the same.
     """
-    ck = torch.load(path, map_location="cpu", weights_only=False)
+    ck = torch.load(path, map_location="cpu", weights_only=False, pickle_module=_lenient_pickle)
     sd = {k.removeprefix("backbone."): v for k, v in ck["state_dict"].items()
           if k.startswith("backbone.")}
     model = DiT(causal=causal)

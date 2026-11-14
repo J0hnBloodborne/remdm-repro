@@ -11,3 +11,4 @@ faiss-cpu
 scipy
 gdown
 pytest
+omegaconf
