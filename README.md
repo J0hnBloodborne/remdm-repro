@@ -12,6 +12,7 @@ Reimplementation of *Remasking Discrete Diffusion Models with Inference-Time Sca
 | `train.py` | Resumable small-model training on TinyStories |
 | `eval_ppl.py` | Gate 1: validation perplexity of `mdlm-owt` (ours: 23.06; published ≤23.21) |
 | `score.py` | Generative perplexity, entropy and MAUVE for finished jobs |
+| `diagnose.py` | Corruption diagnostic: which signal detects wrong tokens (ROC AUC) |
 | `data.py` | OpenWebText validation blocks and TinyStories tokenizer and blocks |
 | `tests/` | Sampler tests against a literal port of the official step formulas |
 
@@ -111,6 +112,7 @@ Run on one machine after merging shards. It needs the OpenWebText validation blo
 python data.py owt
 python score.py                  # every job with at least 1,000 samples
 python eval_ppl.py               # Gate 1
+python diagnose.py --blocks 500  # corruption diagnostic, about 30 GPU-minutes
 ```
 
 Results go to `runs/scores/summary.csv`.
