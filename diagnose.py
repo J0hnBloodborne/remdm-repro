@@ -42,11 +42,13 @@ def score_by_masking(model, x, gen, frac_fn, passes):
     B, L = x.shape
     score = torch.full((B, L), float("nan"), device=x.device)
     for _ in range(passes):
+        if not score.isnan().any():
+            break
         frac = frac_fn(B)[:, None]
         m = torch.rand((B, L), device=x.device, generator=gen) < frac
         m &= score.isnan()
-        if not m.any():
-            break
+        if not m.any():  # this pass hit no unscored position
+            continue
         p = token_prob(model, torch.where(m, MASK_ID, x), x, m.nonzero(as_tuple=True))
         score[m] = -p
     return score
