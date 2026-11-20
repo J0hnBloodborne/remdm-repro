@@ -74,7 +74,7 @@ Open [`colab_worker.ipynb`](https://colab.research.google.com/github/J0hnBloodbo
 python sample.py --batch-size 8 --skip mdlm_T128 mdlm_T512 fb_T128 fb_T512 remdm-cap_T128_eta0.04 remdm-cap_T512_eta0.04 ar
 ```
 
-Without a browser, `colab_cli_worker.py` runs the same jobs through the Colab CLI (`pip install google-colab-cli`, Python 3.12 or later, then log in once). It keeps the VM busy, downloads shards to `runs/samples` every 10 minutes and starts a new VM when one is lost:
+Without a browser, `colab_cli_worker.py` runs the same jobs through the Colab CLI (`pip install google-colab-cli`, Python 3.12 or later, then log in once). It keeps the VM busy, downloads shards to `runs/samples` every 5 minutes and starts a new VM when one is lost:
 
 ```
 set COLAB_CLI=<path to colab.exe>

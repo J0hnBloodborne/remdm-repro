@@ -2,7 +2,7 @@
 
 A Colab VM is reclaimed about 25 minutes after its kernel goes idle, so this
 script keeps a heartbeat cell running in the kernel for as long as the worker
-runs. Every 10 minutes it downloads finished shards into <out>/samples. When
+runs. Every 5 minutes it downloads finished shards into <out>/samples. When
 the VM is lost it starts a new one, uploads the shards it already has (so they
 are not computed again) and starts the worker again. Stop it with Ctrl+C; the
 VM keeps running until it goes idle, or stop it with `colab stop -s <name>`.
@@ -27,7 +27,6 @@ HERE = Path(__file__).parent
 REPO, ROUT = "/content/remdm", "/content/runs"
 COLAB_JOBS = ["mdlm_T128", "mdlm_T512", "fb_T128", "fb_T512",
               "remdm-cap_T128_eta0.04", "remdm-cap_T512_eta0.04", "ar"]
-DOWNLOAD_EVERY = 600
 
 
 def log(msg):
@@ -95,32 +94,59 @@ else:
 """).strip())
 
 
-HEARTBEAT = f"""import subprocess, time
+# The heartbeat cell holds the kernel, so other cells cannot run beside it. It
+# therefore packs new shards into /content/bundles/*.tar itself and prints their
+# names; the driver fetches them with `colab download`, which needs no kernel.
+HEARTBEAT = f"""import glob, os, subprocess, tarfile, time
+R = '{ROUT}'
 def last():
-    return subprocess.run(['tail', '-n', '1', '{ROUT}/logs/worker.log'], capture_output=True, text=True).stdout.strip()
+    return subprocess.run(['tail', '-n', '1', R + '/logs/worker.log'], capture_output=True, text=True).stdout.strip()
+def bundle():
+    done = set(open(R + '/downloaded.txt').read().split())
+    new = sorted(p for p in (os.path.relpath(f, R) for f in glob.glob(R + '/samples/*/*.pt')) if p not in done)
+    if not new:
+        return
+    os.makedirs('/content/bundles', exist_ok=True)
+    name = '/content/bundles/' + time.strftime('%Y%m%d_%H%M%S') + '.tar'
+    with tarfile.open(name + '.tmp', 'w') as tf:
+        for p in new:
+            tf.add(R + '/' + p, arcname=p)
+    os.replace(name + '.tmp', name)
+    with open(R + '/downloaded.txt', 'a') as f:
+        f.write(''.join(p + chr(10) for p in new))
+    print('BUNDLE', name, len(new), flush=True)
 while subprocess.run(['pgrep', '-f', 'sample.py'], capture_output=True).returncode == 0:
     print('heartbeat |', last(), flush=True)
+    bundle()
     time.sleep(300)
+bundle()
 print('worker exited |', last(), flush=True)
 """
 
 
-def download(session):
-    """Fetch shards not downloaded yet; mark them downloaded only after extraction."""
-    out = cell(session, f"""%%bash
-cd {ROUT} && find samples -name '*.pt' | sort | comm -23 - <(sort -u downloaded.txt) > /content/new.txt
-n=$(wc -l < /content/new.txt); [ $n -gt 0 ] && tar -cf /content/bundle.tar -T /content/new.txt; echo NEW $n
-""")
-    n = int(out.split("NEW")[-1].split()[0]) if "NEW" in out else 0
-    if n == 0:
-        return 0
-    with tempfile.TemporaryDirectory() as tmp:
-        t = Path(tmp) / "bundle.tar"
-        colab("download", "-s", session, "/content/bundle.tar", str(t))
-        with tarfile.open(t) as tf:
-            tf.extractall(out_dir(), filter="data")
-    cell(session, f"%%bash\ncat /content/new.txt >> {ROUT}/downloaded.txt\n")
-    return n
+def fetch(session, bundles):
+    """Download and extract each remote bundle; return the ones that failed."""
+    failed = []
+    for b in bundles:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp) / "bundle.tar"
+            try:
+                colab("download", "-s", session, b, str(t))
+                with tarfile.open(t) as tf:
+                    n = len(tf.getmembers())
+                    tf.extractall(out_dir(), filter="data")
+                log(f"downloaded {b} ({n} shards)")
+            except (OSError, tarfile.TarError, subprocess.TimeoutExpired) as e:  # missing or partial download
+                log(f"download of {b} failed ({e}); will retry")
+                failed.append(b)
+    return failed
+
+
+def new_bundles(hb_log, start):
+    with open(hb_log, encoding="utf-8", errors="replace") as f:
+        f.seek(start)
+        text = f.read()
+    return text, [line.split()[1] for line in text.splitlines() if line.startswith("BUNDLE ")]
 
 
 def main():
@@ -131,8 +157,10 @@ def main():
     ap.add_argument("--jobs", nargs="*", default=COLAB_JOBS)
     args = ap.parse_args()
     s = args.session
+    pending = []  # bundles announced but not downloaded yet
     while True:
         if not alive(s):
+            pending = []  # they were on the lost VM; the worker computes them again
             new_session(s, args.gpu, args.jobs)
         start_worker(s, args.jobs, args.batch_size)
         hb_log = out_dir() / "logs" / f"colab_{s}_heartbeat.log"
@@ -144,24 +172,26 @@ def main():
         start = hb_log.stat().st_size
         hb.stdin.write(HEARTBEAT)
         hb.stdin.close()
-        last_dl = time.time()
+        seen = 0
         while hb.poll() is None:
-            time.sleep(15)
-            if time.time() - last_dl > DOWNLOAD_EVERY:
-                last_dl = time.time()
-                try:
-                    log(f"downloaded {download(s)} shards")
-                except Exception as e:  # a failed download is retried next round
-                    log(f"download failed: {e}")
-        with open(hb_log, encoding="utf-8", errors="replace") as f:
-            f.seek(start)
-            text = f.read()
+            time.sleep(60)
+            text, announced = new_bundles(hb_log, start)
+            pending = fetch(s, pending + announced[seen:])
+            seen = len(announced)
+        text, announced = new_bundles(hb_log, start)
         print(text[-500:].strip())
         if not alive(s):
             log("session lost; starting a new one")
             continue
-        log(f"downloaded {download(s)} shards")
+        pending = fetch(s, pending + announced[seen:])
         if "worker exited" in text:
+            for _ in range(5):
+                if not pending:
+                    break
+                pending = fetch(s, pending)
+            if pending:
+                log(f"not downloaded: {pending}; the session stays up, fetch them by hand")
+                return
             log("worker finished; stopping the session")
             print(colab("stop", "-s", s))
             return
