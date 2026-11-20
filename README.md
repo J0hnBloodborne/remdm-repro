@@ -85,18 +85,38 @@ If Kaggle runs the second-seed jobs, also skip `mdlm_T1024_s2 fb_T1024_s2 remdm-
 
 ### Kaggle notebook
 
-Settings: GPU T4 x2, Internet on. Add the GitHub token as a Kaggle secret named `GH_TOKEN`. Use "Save Version > Save & Run All" so it runs in the background for up to 12 hours. One worker per GPU:
+Kaggle runs the second-seed jobs (`mdlm_T1024_s2 fb_T1024_s2 remdm-loop_T1024_eta0.02_s2`), which no other device runs. The T4 computes in fp16 (no bf16); its outputs differ from bf16 by less than bf16 differs from fp32.
+
+Settings: GPU T4 x2, Internet on. Add a GitHub token (read-only, `remdm-repro` only) as a Kaggle secret named `GH_TOKEN`. Use "Save Version > Save & Run All" so it runs in the background for up to 12 hours.
+
+A new session starts empty. From the second session on, attach the previous version's output first (Add Input > Your Work > this notebook), so the cell restores the finished shards and does not compute them again.
+
+Cell 1 (one worker per GPU):
 
 ```
+import os, glob, shutil
 from kaggle_secrets import UserSecretsClient
 tok = UserSecretsClient().get_secret("GH_TOKEN")
-!git clone https://{tok}@github.com/J0hnBloodborne/remdm-repro.git
-%cd remdm-repro
-!pip install -q gdown
-import os; os.environ['REMDM_OUT'] = '/kaggle/working/runs'
-!CUDA_VISIBLE_DEVICES=0 nohup python sample.py --batch-size 16 --max-minutes 690 --worker 0/2 --only mdlm_T1024_s2 fb_T1024_s2 remdm-loop_T1024_eta0.02_s2 > w0.log 2>&1 &
-!CUDA_VISIBLE_DEVICES=1 python sample.py --batch-size 16 --max-minutes 690 --worker 1/2 --only mdlm_T1024_s2 fb_T1024_s2 remdm-loop_T1024_eta0.02_s2
+!git clone -q https://{tok}@github.com/J0hnBloodborne/remdm-repro.git
+%cd /kaggle/working/remdm-repro
+os.environ['REMDM_OUT'] = '/kaggle/working/runs'
+for f in glob.glob('/kaggle/input/**/samples/*/shard_*.pt', recursive=True):
+    dst = '/kaggle/working/runs/samples/' + f.split('/samples/')[-1]
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copy(f, dst)
+JOBS = 'mdlm_T1024_s2 fb_T1024_s2 remdm-loop_T1024_eta0.02_s2'
+!CUDA_VISIBLE_DEVICES=0 nohup python sample.py --batch-size 16 --max-minutes 690 --worker 0/2 --only {JOBS} > /kaggle/working/w0.log 2>&1 &
+!CUDA_VISIBLE_DEVICES=1 python sample.py --batch-size 16 --max-minutes 690 --worker 1/2 --only {JOBS} 2>&1 | tee /kaggle/working/w1.log
 ```
+
+Cell 2 (wait for the first worker, then show progress):
+
+```
+!while pgrep -f "worker 0/2" > /dev/null; do sleep 30; done
+!python sample.py --status | grep _s2
+```
+
+The shards are in the version's output under `runs/samples`. Download that folder and copy it into the main `runs/samples`.
 
 ## Training (RTX 3060)
 
