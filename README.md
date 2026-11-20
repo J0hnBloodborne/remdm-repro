@@ -66,16 +66,15 @@ Or split all tasks statically with `--worker k/n` (for example `0/3`, `1/3`, `2/
 
 To merge results, copy every device's `samples/<job>/shard_*.pt` files into one `runs/samples` folder. Shard file names are unique, so nothing overwrites.
 
-### Colab cell
+### Colab
+
+Open [`colab_worker.ipynb`](https://colab.research.google.com/github/J0hnBloodborne/remdm-repro/blob/main/colab_worker.ipynb) in Colab and follow its first cell. Colab runs the T=128 and T=512 headline rows and the AR baseline, and writes shards to `MyDrive/remdm-runs`. Other devices must skip those jobs:
 
 ```
-!git clone https://<github-token>@github.com/J0hnBloodborne/remdm-repro.git
-%cd remdm-repro
-!pip install -q gdown mauve-text faiss-cpu
-from google.colab import drive; drive.mount('/content/drive')
-import os; os.environ['REMDM_OUT'] = '/content/drive/MyDrive/remdm-runs'
-!python sample.py --batch-size 16 --max-minutes 230
+python sample.py --batch-size 8 --skip mdlm_T128 mdlm_T512 fb_T128 fb_T512 remdm-cap_T128_eta0.04 remdm-cap_T512_eta0.04 ar
 ```
+
+If Kaggle runs the second-seed jobs, also skip `mdlm_T1024_s2 fb_T1024_s2 remdm-loop_T1024_eta0.02_s2`.
 
 ### Kaggle notebook
 
