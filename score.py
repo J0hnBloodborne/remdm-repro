@@ -80,7 +80,7 @@ def features(texts, name):
         if len(cached) >= len(texts):
             return cached[: len(texts)]
     path.parent.mkdir(parents=True, exist_ok=True)
-    feats = get_features_from_input(None, None, texts, "gpt2-large", 1024, 0, name, batch_size=4)
+    feats = get_features_from_input(None, None, texts, "gpt2-large", 1024, 0, name, batch_size=2)
     np.save(path, feats)
     return feats
 
@@ -107,7 +107,7 @@ def main():
     # Two phases, so only one GPT-2 Large is on the GPU at a time. With both the
     # perplexity model and MAUVE's featurizer loaded, an 8 GB card spills into
     # system memory and runs several times slower.
-    eval_model = AutoModelForCausalLM.from_pretrained("gpt2-large").cuda().eval()
+    eval_model = None  # loaded only if some job has no cached perplexity
     rows, texts_by_job = [], {}
     for job in args.jobs or jobs.JOBS:
         tokens, nfe = load_job(job, args.max_shards)
@@ -118,6 +118,8 @@ def main():
         if cache.exists():
             row = json.loads(cache.read_text())
         else:
+            if eval_model is None:
+                eval_model = AutoModelForCausalLM.from_pretrained("gpt2-large").cuda().eval()
             row = {"job": job, "n": len(tokens), "nfe": float(nfe.float().mean()),
                    "entropy": float(np.mean(entropies(tokens))), "gen_ppl": gen_ppl(texts, eval_model, tok)}
             cache.parent.mkdir(parents=True, exist_ok=True)
@@ -128,6 +130,7 @@ def main():
     del eval_model
     gc.collect()
     torch.cuda.empty_cache()
+    print(f"GPU memory still allocated before MAUVE: {torch.cuda.memory_allocated() / 2**30:.2f} GiB", flush=True)
 
     p_feats = features(human_texts(tok, args.human), f"human_owt_valid_n{args.human}")
     for row in rows:
