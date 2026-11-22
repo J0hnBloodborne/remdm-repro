@@ -25,8 +25,14 @@ COLAB = os.environ.get("COLAB_CLI", "colab")
 ENV = {**os.environ, "MSYS_NO_PATHCONV": "1"}  # Git Bash must not rewrite /content paths
 HERE = Path(__file__).parent
 REPO, ROUT = "/content/remdm", "/content/runs"
+# Every first-seed job: the 3070 crashed too often to finish its share.
 COLAB_JOBS = ["mdlm_T128", "mdlm_T512", "fb_T128", "fb_T512",
-              "remdm-cap_T128_eta0.04", "remdm-cap_T512_eta0.04", "ar"]
+              "remdm-cap_T128_eta0.04", "remdm-cap_T512_eta0.04", "ar",
+              "mdlm_T1024", "fb_T1024", "remdm-loop_T1024_eta0.02",
+              "mdlm_T2048", "remdm-loop_T2048_eta0.02",
+              "mdlm_T512_p0.8", "mdlm_T512_p0.85", "mdlm_T512_p0.95", "mdlm_T512_p1.0",
+              "remdm-cap_T512_eta0.01", "remdm-cap_T512_eta0.02",
+              "remdm-cap_T512_eta0.08", "remdm-cap_T512_eta0.16"]
 
 
 def log(msg):
