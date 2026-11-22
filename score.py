@@ -13,8 +13,10 @@ GPT-2 Large features are cached per job, so rescoring is cheap.
 
   python score.py                 # every job with at least --min shards
   python score.py --jobs mdlm_T1024 remdm-loop_T1024_eta0.02
+  python score.py --max-shards 25   # screening: first 1,000 samples of each job
 """
 import argparse
+import gc
 import csv
 import json
 
@@ -28,9 +30,9 @@ N_HUMAN = 5000
 MAUVE_SEEDS = (25, 26, 27)  # 25 is the mauve default
 
 
-def load_job(job):
+def load_job(job, max_shards=None):
     toks, nfe = [], []
-    for s in range(jobs.n_shards(job)):
+    for s in range(min(jobs.n_shards(job), max_shards or jobs.n_shards(job))):
         p = shard_path(job, s)
         if p.exists():
             d = torch.load(p, weights_only=False)
@@ -97,33 +99,48 @@ def main():
     ap.add_argument("--jobs", nargs="*")
     ap.add_argument("--min", type=int, default=25, help="minimum shards (25 = 1,000 samples)")
     ap.add_argument("--human", type=int, default=N_HUMAN, help="reference texts (pipeline tests only)")
+    ap.add_argument("--max-shards", type=int, help="use only the first N shards of each job")
     args = ap.parse_args()
 
     tok = AutoTokenizer.from_pretrained("gpt2")
-    human = human_texts(tok, args.human)
-    p_feats = features(human, f"human_owt_valid_n{len(human)}")
-    eval_model = AutoModelForCausalLM.from_pretrained("gpt2-large").cuda().eval()
 
-    rows = []
+    # Two phases, so only one GPT-2 Large is on the GPU at a time. With both the
+    # perplexity model and MAUVE's featurizer loaded, an 8 GB card spills into
+    # system memory and runs several times slower.
+    eval_model = AutoModelForCausalLM.from_pretrained("gpt2-large").cuda().eval()
+    rows, texts_by_job = [], {}
     for job in args.jobs or jobs.JOBS:
-        tokens, nfe = load_job(job)
+        tokens, nfe = load_job(job, args.max_shards)
         if tokens is None or len(tokens) < args.min * jobs.SHARD:
             continue
-        n = len(tokens)
         texts = tok.batch_decode(tokens.long())
-        ent = entropies(tokens)
-        ppl = gen_ppl(texts, eval_model, tok)
-        n = min(n, len(p_feats))
-        q_feats = features(texts[:n], f"{job}_n{n}")
+        cache = out_dir() / "scores" / "ppl" / f"{job}_n{len(tokens)}.json"  # a stopped run resumes here
+        if cache.exists():
+            row = json.loads(cache.read_text())
+        else:
+            row = {"job": job, "n": len(tokens), "nfe": float(nfe.float().mean()),
+                   "entropy": float(np.mean(entropies(tokens))), "gen_ppl": gen_ppl(texts, eval_model, tok)}
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(json.dumps(row))
+        rows.append(row)
+        texts_by_job[job] = texts
+        print(json.dumps(row), flush=True)
+    del eval_model
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    p_feats = features(human_texts(tok, args.human), f"human_owt_valid_n{args.human}")
+    for row in rows:
+        n = min(row["n"], len(p_feats))
+        q_feats = features(texts_by_job[row["job"]][:n], f"{row['job']}_n{n}")
+        gc.collect()
+        torch.cuda.empty_cache()
         scores = [mauve.compute_mauve(p_features=p_feats[:n], q_features=q_feats, seed=s).mauve
                   for s in MAUVE_SEEDS]
-        row = {"job": job, "n": n, "nfe": float(nfe.float().mean()), "entropy": float(np.mean(ent)),
-               "gen_ppl": ppl, "mauve": float(np.mean(scores)), "mauve_std": float(np.std(scores)),
-               "mauve_seeds": scores}
-        rows.append(row)
+        row.update(n=n, mauve=float(np.mean(scores)), mauve_std=float(np.std(scores)), mauve_seeds=scores)
         print(json.dumps(row), flush=True)
 
-    dst = out_dir() / "scores" / "summary.csv"
+    dst = out_dir() / "scores" / (f"summary_first{args.max_shards}.csv" if args.max_shards else "summary.csv")
     with open(dst, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
         w.writeheader()
