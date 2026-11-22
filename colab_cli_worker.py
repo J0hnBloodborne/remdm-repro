@@ -39,8 +39,17 @@ def colab(*args, stdin=None, timeout=300):
     return r.stdout + r.stderr
 
 
-def cell(session, code, timeout=300):
-    return colab("exec", "-s", session, "--timeout", str(timeout), stdin=code, timeout=timeout + 60)
+def cell(session, code, timeout=300, tries=3):
+    """Run a cell. Some exec calls hang at random, so a hung call is retried after a
+    kernel restart (which clears any queued copy); every cell here is safe to run twice."""
+    for k in range(tries):
+        try:
+            return colab("exec", "-s", session, "--timeout", str(timeout), stdin=code, timeout=timeout + 60)
+        except subprocess.TimeoutExpired:
+            if k == tries - 1:
+                raise
+            log("cell hung; restarting the kernel and running it again")
+            colab("restart-kernel", "-s", session)
 
 
 def alive(session):
@@ -51,14 +60,28 @@ def out_dir():
     return Path(os.environ.get("REMDM_OUT", HERE / "runs"))
 
 
-def upload_tar(session, paths, root, remote):
-    """Pack local paths (relative to root) into one tar and upload it."""
-    with tempfile.TemporaryDirectory() as tmp:
-        t = Path(tmp) / "up.tar"
-        with tarfile.open(t, "w") as tf:
-            for p in paths:
-                tf.add(root / p, arcname=str(p).replace("\\", "/"))
-        print(colab("upload", "-s", session, str(t), remote).strip())
+def upload_tars(session, paths, root, per_tar=100):
+    """Upload local paths (relative to root) as /content/have_<k>.tar parts.
+
+    Large single uploads kept dropping, so the parts are small and retried one by one."""
+    for k in range(0, len(paths), per_tar):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp) / "up.tar"
+            with tarfile.open(t, "w") as tf:
+                for p in paths[k:k + per_tar]:
+                    tf.add(root / p, arcname=str(p).replace("\\", "/"))
+            upload(session, t, f"/content/have_{k // per_tar:03d}.tar")
+
+
+def upload(session, local, remote, tries=5):
+    """Upload a file; a dropped connection is retried, a lasting failure stops the driver."""
+    for _ in range(tries):
+        out = colab("upload", "-s", session, str(local), remote, timeout=900).strip()
+        print(out)
+        if "Uploaded" in out:
+            return
+        time.sleep(30)
+    raise RuntimeError(f"upload of {local} to {remote} failed {tries} times")
 
 
 def new_session(session, gpu, jobs):
@@ -67,31 +90,41 @@ def new_session(session, gpu, jobs):
     with tempfile.TemporaryDirectory() as tmp:
         t = Path(tmp) / "code.tar"
         subprocess.run(["git", "-C", str(HERE), "archive", "-o", str(t), "HEAD"], check=True)
-        print(colab("upload", "-s", session, str(t), "/content/code.tar").strip())
+        upload(session, t, "/content/code.tar")
     have = [p.relative_to(out_dir()) for j in jobs for p in (out_dir() / "samples" / j).glob("shard_*.pt")]
     if have:
-        upload_tar(session, have, out_dir(), "/content/have.tar")
-    print(cell(session, f"""%%bash
+        upload_tars(session, have, out_dir())
+    out = cell(session, f"""%%bash
 mkdir -p {REPO} {ROUT}/logs && tar -xf /content/code.tar -C {REPO}
 touch {ROUT}/downloaded.txt
-if [ -f /content/have.tar ]; then tar -xf /content/have.tar -C {ROUT} && tar -tf /content/have.tar >> {ROUT}/downloaded.txt; fi
+n=0; for t in /content/have_*.tar; do [ -f "$t" ] || continue; tar -xf "$t" -C {ROUT} && tar -tf "$t" >> {ROUT}/downloaded.txt && n=$((n + $(tar -tf "$t" | wc -l))); done
 pip install -q gdown omegaconf 2>&1 | tail -1
-echo shards uploaded: $(tar -tf /content/have.tar 2>/dev/null | wc -l)
-""", timeout=600).strip())
+echo shards uploaded: $n
+""", timeout=600).strip()
+    print(out)
+    # Without the finished shards the worker would compute them all again.
+    if f"shards uploaded: {len(have)}" not in out:
+        raise RuntimeError(f"expected {len(have)} shards on the VM; not starting the worker")
+    cell(session, "%%bash\ntouch /content/setup_done\n")
 
 
 def start_worker(session, jobs, batch):
     # Popen in its own session: a %%bash cell with a background job never returned.
-    print(cell(session, f"""import os, subprocess
+    out = cell(session, f"""import os, subprocess
 if subprocess.run(['pgrep', '-f', 'sample.py'], capture_output=True).returncode == 0:
     print('worker already running')
+elif not os.path.exists('/content/setup_done'):
+    print('setup incomplete')
 else:
     subprocess.Popen(['python', '-u', 'sample.py', '--batch-size', '{batch}', '--only', *{jobs!r}],
                      cwd='{REPO}', env={{**os.environ, 'REMDM_OUT': '{ROUT}', 'HF_HOME': '/content/hf_cache'}},
                      stdin=subprocess.DEVNULL, stdout=open('{ROUT}/logs/worker.log', 'ab'),
                      stderr=subprocess.STDOUT, start_new_session=True)
     print('worker started')
-""").strip())
+""").strip()
+    print(out)
+    if "setup incomplete" in out:
+        raise RuntimeError("the VM was not set up; stop it with `colab stop` and run this again")
 
 
 # The heartbeat cell holds the kernel, so other cells cannot run beside it. It
@@ -158,11 +191,22 @@ def main():
     args = ap.parse_args()
     s = args.session
     pending = []  # bundles announced but not downloaded yet
+    setup_failures = 0
     while True:
-        if not alive(s):
-            pending = []  # they were on the lost VM; the worker computes them again
-            new_session(s, args.gpu, args.jobs)
-        start_worker(s, args.jobs, args.batch_size)
+        try:
+            if not alive(s):
+                pending = []  # they were on the lost VM; the worker computes them again
+                new_session(s, args.gpu, args.jobs)
+            start_worker(s, args.jobs, args.batch_size)
+        except (RuntimeError, subprocess.TimeoutExpired) as e:
+            setup_failures += 1
+            if setup_failures >= 5:
+                raise
+            log(f"setup failed ({str(e)[:200]}); stopping the VM and trying again")
+            print(colab("stop", "-s", s).strip())
+            time.sleep(60)
+            continue
+        setup_failures = 0
         hb_log = out_dir() / "logs" / f"colab_{s}_heartbeat.log"
         hb_log.parent.mkdir(parents=True, exist_ok=True)
         with open(hb_log, "a", encoding="utf-8") as f:
