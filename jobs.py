@@ -4,6 +4,8 @@ A task is one (job, shard) pair. Tasks are ordered by priority so that any
 worker that stops early has finished the most important shards first. The
 first 1,000 samples of the headline jobs are the screening runs (Gate 2).
 """
+from dataclasses import replace
+
 from samplers import SamplerConfig
 
 SHARD = 40  # samples per shard: about 7 min on an RTX 3070 at T=1024
@@ -35,15 +37,34 @@ _add("ar", "ar", None, 5000)
 _add("remdm-conf_T1024", "diffusion", _cfg("remdm-conf", 1024), 1000)
 _add("mdlm_T1024_fp32", "diffusion", _cfg("mdlm", 1024, precision="fp32"), 1000)
 
+# Official numerics: the official code computes top-p in bf16, where the cumsum
+# stalls below p and top-p is switched off on flat distributions. These rows
+# reproduce the paper's numbers; the fp64 rows above are correct top-p.
+for name, cfg in (("mdlm_T128", _cfg("mdlm", 128)),
+                  ("fb_T128", _cfg("fb", 128)),
+                  ("remdm-cap_T128_eta0.04", _cfg("remdm-cap", 128, eta=0.04))):
+    _add(name + "_bf16", "diffusion", replace(cfg, precision="bf16-official"), 5000)
+for name, cfg in (("mdlm_T1024", _cfg("mdlm", 1024)),
+                  ("remdm-loop_T1024_eta0.02", _cfg("remdm-loop", 1024, eta=0.02))):
+    _add(name + "_bf16", "diffusion", replace(cfg, precision="bf16-official"), 2000)
+
+# Matched-entropy sweep. Every ReMDM setting has lower entropy than MDLM at
+# p = 0.9, so only MDLM with p < 0.9 can match it. T=1024 and T=128 pair MDLM
+# with the headline ReMDM rows (entropy gap about 0.07 nats); T=512 pairs it
+# with ReMDM-cap at several eta. p = 1.0 is a 400-sample calibration row.
+for p in (0.8, 0.85):
+    _add(f"mdlm_T1024_p{p}", "diffusion", _cfg("mdlm", 1024, nucleus_p=p), 2000)
+    _add(f"mdlm_T128_p{p}", "diffusion", _cfg("mdlm", 128, nucleus_p=p), 2000)
+for p in (0.7, 0.75, 0.8, 0.85):
+    _add(f"mdlm_T512_p{p}", "diffusion", _cfg("mdlm", 512, nucleus_p=p), 2000)
+_add("mdlm_T512_p1.0", "diffusion", _cfg("mdlm", 512, nucleus_p=1.0), 400)
+for eta in (0.01, 0.02, 0.03):
+    _add(f"remdm-cap_T512_eta{eta}", "diffusion", _cfg("remdm-cap", 512, eta=eta), 2000)
+
 # Longer runs
 _add("mdlm_T2048", "diffusion", _cfg("mdlm", 2048), 2000)
 _add("remdm-loop_T2048_eta0.02", "diffusion", _cfg("remdm-loop", 2048, eta=0.02), 2000)
-
-# Matched-entropy sweep at T=512 (p=0.9 MDLM and eta=0.04 ReMDM are headline jobs)
-for p in (0.8, 0.85, 0.95, 1.0):
-    _add(f"mdlm_T512_p{p}", "diffusion", _cfg("mdlm", 512, nucleus_p=p), 2000)
-for eta in (0.01, 0.02, 0.08, 0.16):
-    _add(f"remdm-cap_T512_eta{eta}", "diffusion", _cfg("remdm-cap", 512, eta=eta), 2000)
+LONG = {"mdlm_T2048", "remdm-loop_T2048_eta0.02"}
 
 # Second seed of the T=1024 headline rows (lowest priority; cut first)
 for name in ("mdlm_T1024", "fb_T1024", "remdm-loop_T1024_eta0.02"):
@@ -63,8 +84,10 @@ HEADLINE_FAST = {"mdlm_T128", "mdlm_T512", "fb_T128", "fb_T512",
 
 def _tier(name, shard):
     """0: screening at T=1024, 1: screening at T<1024, 2: rest of headline + AR,
-    3: long runs and entropy sweep, 4: second seed."""
+    3: official-numerics rows and entropy sweep, 4: T=2048, 5: second seed."""
     if name.endswith("_s2"):
+        return 5
+    if name in LONG:
         return 4
     screen = shard * SHARD < 1000
     if name in HEADLINE_T1024:

@@ -30,7 +30,7 @@ class SamplerConfig:
     t_off: float = 0.05
     alpha_on: float = 0.9
     length: int = 1024
-    precision: str = "fp64"  # fp64 | fp32 (Zheng et al. precision check)
+    precision: str = "fp64"  # fp64 | fp32 | bf16-official (see nucleus_official_bf16)
 
 
 SAMPLERS = ("mdlm", "remdm-cap", "remdm-rescale", "remdm-conf", "remdm-loop", "fb")
@@ -79,12 +79,53 @@ def conf_sigma_max(t, dt):
     return min(1.0, (1 - alpha_s) / alpha_t) if alpha_t > 0 else 1.0
 
 
+def _cumsum_1024_rows(sp):
+    """cumsum along the vocabulary in calls of exactly 1,024 rows.
+
+    The official code calls cumsum on a (1, 1024, V) bf16 tensor. The CUDA scan
+    accumulates in the input dtype, and its thread layout depends on the row
+    count, so padding every call to 1,024 rows reproduces the official
+    rounding exactly. Rows do not affect each other."""
+    out = []
+    for s in range(0, len(sp), 1024):
+        chunk = sp[s: s + 1024]
+        pad = torch.zeros((1024 - len(chunk), sp.shape[1]), dtype=sp.dtype, device=sp.device)
+        out.append(torch.cumsum(torch.cat([chunk, pad])[None], dim=-1)[0, : len(chunk)])
+    return torch.cat(out)
+
+
+def nucleus_official_bf16(logits, p, generator, mask_id=MASK_ID):
+    """Nucleus sampling with the official code's numerics.
+
+    The official backbone returns bf16 logits, and SUBS, exp, sort, cumsum and
+    the top-p mask all run in bf16. On flat distributions the bf16 cumsum stops
+    growing below p, so every token is kept and top-p has no effect. This path
+    exists to reproduce the paper's numbers; fp64 is the correct top-p."""
+    lg = logits.to(torch.bfloat16)  # exact: model.logits returns bf16 values as fp32
+    lg[:, mask_id] += -1000000.0    # official neg_infinity
+    lg = lg - torch.logsumexp(lg, dim=-1, keepdim=True)
+    probs = lg.exp()
+    if p < 1:
+        sp, si = torch.sort(probs, descending=True, dim=-1)
+        keep = _cumsum_1024_rows(sp) <= p
+        keep[:, 0] = True
+        sp = sp * keep
+        sp = sp / sp.sum(-1, keepdim=True)
+        probs = torch.zeros_like(probs).scatter_(-1, si, sp)
+    probs = probs.to(torch.float64)  # official _sample_categorical casts to float64
+    u = torch.rand(probs.shape, device=probs.device, dtype=torch.float64, generator=generator)
+    tok = (probs / (1e-10 - (u + 1e-10).log())).argmax(-1)
+    return tok, probs.gather(-1, tok[:, None]).squeeze(-1)
+
+
 def nucleus_sample(logits, p, precision, generator, mask_id=MASK_ID):
     """Draw one token per row of logits (n, V). Returns (tokens, prob of token).
 
     SUBS: [MASK] gets no mass. Nucleus filtering as the official code
     (keep sorted tokens while cumulative prob <= p, always keep the top one).
     """
+    if precision == "bf16-official":
+        return nucleus_official_bf16(logits, p, generator, mask_id)
     dtype = torch.float64 if precision == "fp64" else torch.float32
     logits = logits.clone()
     logits[:, mask_id] = -float("inf")
