@@ -22,7 +22,9 @@ import time
 from pathlib import Path
 
 COLAB = os.environ.get("COLAB_CLI", "colab")
-ENV = {**os.environ, "MSYS_NO_PATHCONV": "1"}  # Git Bash must not rewrite /content paths
+# Git Bash must not rewrite /content paths. UTF-8: the CLI crashed printing a
+# progress-bar character with the Windows console code page.
+ENV = {**os.environ, "MSYS_NO_PATHCONV": "1", "PYTHONIOENCODING": "utf-8"}
 HERE = Path(__file__).parent
 REPO, ROUT = "/content/remdm", "/content/runs"
 # Every first-seed job: the 3070 crashed too often to finish its share.
@@ -139,7 +141,8 @@ else:
 HEARTBEAT = f"""import glob, os, subprocess, tarfile, time
 R = '{ROUT}'
 def last():
-    return subprocess.run(['tail', '-n', '1', R + '/logs/worker.log'], capture_output=True, text=True).stdout.strip()
+    line = subprocess.run(['tail', '-n', '1', R + '/logs/worker.log'], capture_output=True, text=True).stdout.strip()
+    return line.encode('ascii', 'replace').decode()  # progress bars carry non-ASCII characters
 def bundle():
     done = set(open(R + '/downloaded.txt').read().split())
     new = sorted(p for p in (os.path.relpath(f, R) for f in glob.glob(R + '/samples/*/*.pt')) if p not in done)
