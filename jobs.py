@@ -46,24 +46,25 @@ for name, cfg in (("mdlm_T128", _cfg("mdlm", 128)),
     _add(name + "_bf16", "diffusion", replace(cfg, precision="bf16-official"), 5000)
 for name, cfg in (("mdlm_T1024", _cfg("mdlm", 1024)),
                   ("remdm-loop_T1024_eta0.02", _cfg("remdm-loop", 1024, eta=0.02))):
-    _add(name + "_bf16", "diffusion", replace(cfg, precision="bf16-official"), 2000)
+    _add(name + "_bf16", "diffusion", replace(cfg, precision="bf16-official"), 5000)
 
 # Matched-entropy sweep. Every ReMDM setting has lower entropy than MDLM at
 # p = 0.9, so only MDLM with p < 0.9 can match it. T=1024 and T=128 pair MDLM
 # with the headline ReMDM rows (entropy gap about 0.07 nats); T=512 pairs it
 # with ReMDM-cap at several eta. p = 1.0 is a 400-sample calibration row.
+# p < 0.8 was dropped: its entropy is below every ReMDM setting.
 for p in (0.8, 0.85):
     _add(f"mdlm_T1024_p{p}", "diffusion", _cfg("mdlm", 1024, nucleus_p=p), 2000)
     _add(f"mdlm_T128_p{p}", "diffusion", _cfg("mdlm", 128, nucleus_p=p), 2000)
-for p in (0.7, 0.75, 0.8, 0.85):
     _add(f"mdlm_T512_p{p}", "diffusion", _cfg("mdlm", 512, nucleus_p=p), 2000)
 _add("mdlm_T512_p1.0", "diffusion", _cfg("mdlm", 512, nucleus_p=1.0), 400)
 for eta in (0.01, 0.02, 0.03):
     _add(f"remdm-cap_T512_eta{eta}", "diffusion", _cfg("remdm-cap", 512, eta=eta), 2000)
 
 # Longer runs
-_add("mdlm_T2048", "diffusion", _cfg("mdlm", 2048), 2000)
-_add("remdm-loop_T2048_eta0.02", "diffusion", _cfg("remdm-loop", 2048, eta=0.02), 2000)
+# 1,000 samples: compared with the other rows at n = 1,000 (screening scores)
+_add("mdlm_T2048", "diffusion", _cfg("mdlm", 2048), 1000)
+_add("remdm-loop_T2048_eta0.02", "diffusion", _cfg("remdm-loop", 2048, eta=0.02), 1000)
 LONG = {"mdlm_T2048", "remdm-loop_T2048_eta0.02"}
 
 # Second seed of the T=1024 headline rows (lowest priority; cut first)

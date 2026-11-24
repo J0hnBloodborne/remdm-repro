@@ -37,7 +37,7 @@ COLAB_JOBS = ["mdlm_T128", "mdlm_T512", "fb_T128", "fb_T512",
               "mdlm_T128_bf16", "fb_T128_bf16", "remdm-cap_T128_eta0.04_bf16",
               "mdlm_T1024_bf16", "remdm-loop_T1024_eta0.02_bf16",
               "mdlm_T1024_p0.8", "mdlm_T1024_p0.85", "mdlm_T128_p0.8", "mdlm_T128_p0.85",
-              "mdlm_T512_p0.7", "mdlm_T512_p0.75", "mdlm_T512_p0.8", "mdlm_T512_p0.85",
+              "mdlm_T512_p0.8", "mdlm_T512_p0.85",
               "mdlm_T512_p1.0",
               "remdm-cap_T512_eta0.01", "remdm-cap_T512_eta0.02", "remdm-cap_T512_eta0.03",
               "mdlm_T2048", "remdm-loop_T2048_eta0.02"]
