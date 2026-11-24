@@ -16,6 +16,7 @@ once. Set COLAB_CLI to the colab executable if it is not on PATH.
 import argparse
 import os
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -197,6 +198,7 @@ def new_bundles(hb_log, start):
 
 
 def main():
+    sys.stdout.reconfigure(errors="replace")  # CLI tracebacks contain box-drawing characters
     ap = argparse.ArgumentParser()
     ap.add_argument("--session", default="remdm")
     ap.add_argument("--gpu", default="L4")
