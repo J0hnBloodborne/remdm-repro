@@ -213,6 +213,11 @@ def main():
             if not alive(s):
                 pending = []  # they were on the lost VM; the worker computes them again
                 new_session(s, args.gpu, args.jobs)
+            else:
+                # A heartbeat cell from a dropped connection may still hold the
+                # kernel; a new one would wait behind it forever. The worker
+                # runs outside the kernel and keeps running.
+                colab("restart-kernel", "-s", s)
             start_worker(s, args.jobs, args.batch_size)
         except (RuntimeError, subprocess.TimeoutExpired) as e:
             setup_failures += 1
@@ -255,8 +260,7 @@ def main():
             log("worker finished; stopping the session")
             print(colab("stop", "-s", s))
             return
-        log("heartbeat connection dropped; restarting the kernel (the worker keeps running)")
-        colab("restart-kernel", "-s", s)
+        log("heartbeat connection dropped; reconnecting (the worker keeps running)")
 
 
 if __name__ == "__main__":
