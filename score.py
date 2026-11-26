@@ -52,7 +52,9 @@ def entropies(tokens):
 
 
 @torch.no_grad()
-def gen_ppl(texts, model, tok, batch_size=2):
+def gen_ppl(texts, model, tok, batch_size=1):
+    # Batch size 1: at 2, GPT-2 Large spills out of an 8 GB card shared with the
+    # desktop and runs about 5 times slower. Batching does not change the value.
     eos = tok.eos_token_id
     enc = [tok(t, truncation=True, max_length=1024)["input_ids"] for t in texts]
     order = sorted(range(len(enc)), key=lambda i: len(enc[i]))
