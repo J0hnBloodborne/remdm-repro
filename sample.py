@@ -108,6 +108,9 @@ def main():
     ap.add_argument("--worker", default="0/1", help="k/n: take task i when i %% n == k")
     ap.add_argument("--only", nargs="*", help="restrict to these jobs")
     ap.add_argument("--skip", nargs="*", default=[], help="leave these jobs to another device")
+    ap.add_argument("--reverse", action="store_true",
+                    help="take tasks from the end of the queue, so that a device without the shared "
+                         "folder can work on the same jobs from the other end")
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--max-minutes", type=float, default=float("inf"))
     ap.add_argument("--status", action="store_true")
@@ -119,6 +122,8 @@ def main():
     device = "cuda"
     todo = [(j, s) for i, (j, s) in enumerate(jobs.tasks())
             if i % n == k and (not args.only or j in args.only) and j not in args.skip]
+    if args.reverse:
+        todo.reverse()
     deadline = time.time() + args.max_minutes * 60
     models, last = {}, None
     log(f"worker started on {torch.cuda.get_device_name()}, {len(todo)} tasks in queue")
