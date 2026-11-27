@@ -65,7 +65,10 @@ for eta in (0.01, 0.02, 0.03):
 # 1,000 samples: compared with the other rows at n = 1,000 (screening scores)
 _add("mdlm_T2048", "diffusion", _cfg("mdlm", 2048), 1000)
 _add("remdm-loop_T2048_eta0.02", "diffusion", _cfg("remdm-loop", 2048, eta=0.02), 1000)
-LONG = {"mdlm_T2048", "remdm-loop_T2048_eta0.02"}
+# MDLM at T=2048 uses about as many network passes as ReMDM-loop at T=1024;
+# p=0.85 brings its entropy near ReMDM-loop's (compute- and entropy-matched).
+_add("mdlm_T2048_p0.85", "diffusion", _cfg("mdlm", 2048, nucleus_p=0.85), 1000)
+LONG = {"mdlm_T2048", "remdm-loop_T2048_eta0.02", "mdlm_T2048_p0.85"}
 
 # Second seed of the T=1024 headline rows (lowest priority; cut first)
 for name in ("mdlm_T1024", "fb_T1024", "remdm-loop_T1024_eta0.02"):
