@@ -105,8 +105,13 @@ for f in glob.glob('/kaggle/input/**/samples/*/shard_*.pt', recursive=True):
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     shutil.copy(f, dst)
 JOBS = 'mdlm_T1024_s2 fb_T1024_s2 remdm-loop_T1024_eta0.02_s2'
-!CUDA_VISIBLE_DEVICES=0 nohup python sample.py --batch-size 16 --max-minutes 690 --worker 0/2 --only {JOBS} > /kaggle/working/w0.log 2>&1 &
+# Kaggle's Python 3.13 image rejects background jobs started with "!... &".
+import subprocess
+w0 = subprocess.Popen(f'python sample.py --batch-size 16 --max-minutes 690 --worker 0/2 --only {JOBS}',
+                      shell=True, env={**os.environ, 'CUDA_VISIBLE_DEVICES': '0'},
+                      stdout=open('/kaggle/working/w0.log', 'w'), stderr=subprocess.STDOUT)
 !CUDA_VISIBLE_DEVICES=1 python sample.py --batch-size 16 --max-minutes 690 --worker 1/2 --only {JOBS} 2>&1 | tee /kaggle/working/w1.log
+w0.wait()
 ```
 
 Cell 2 (wait for the first worker, then show progress):
