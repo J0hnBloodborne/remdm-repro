@@ -10,8 +10,8 @@ Paper: *Remasking Discrete Diffusion Models with Inference-Time Scaling* (Wang e
 - ReMDM beats MDLM at matched entropy and near-matched compute. At every ReMDM setting we tested (`n = 2,000`), its MAUVE is 1.7 to 2.8 times that of MDLM with the same sample entropy, and the gain grows with T. Matching compute (`mdlm_T2048_p0.85`, NFE 806, `n = 1,000`) reaches MAUVE 0.283 against `remdm-loop_T1024_eta0.02` at 0.657 (NFE 955).
 - The paper's Table 1 depends on a bf16 numerics bug in the official code. Its top-p filter computes a cumulative sum in bf16, and that sum stalls at about 0.78 to 0.85. On flat distributions the sum never reaches p = 0.9, so every token is kept and top-p has no effect. With these numerics, our MDLM and ReMDM rows reproduce Table 1 closely in entropy, Gen PPL and MAUVE. With correct fp64 top-p, entropy and Gen PPL are lower than the paper's.
 - Only `fb_T128_bf16` diverges from Table 1 (Gen PPL 46.5 against 42.8, MAUVE 0.033 against 0.064). Code and math checks show our `fb` matches the released `diffusion.py` `forward-backward` branch, whose expected remasks per token is fixed at about 1.0 for every T.
-- TinyStories from-scratch training is finishing on Kaggle: `ts_cont` finished at 45,000 steps (val ppl 5.901), and `ts_disc` and `ts_disc_nocarry` are finishing in a second Kaggle session.
-- Left to do: merge the second Kaggle session and sample the TinyStories models, merge and score the partner's second seed (`_s2`), build and evaluate the re-predict remasking contribution, and write the report.
+- TinyStories from-scratch training is complete: `ts_cont` finished at `val_ppl` 5.901, `ts_disc` at 5.939, and `ts_disc_nocarry` at 5.893 (all 45,000 steps on Kaggle T4 x2).
+- Left to do: sample the three TinyStories checkpoints, merge and score the partner's second seed (`_s2`), build and evaluate the re-predict remasking contribution, and write the report.
 
 ## What we built
 
@@ -229,13 +229,13 @@ A bug in `score_by_masking` stopped the loop early, so repredict covered 98.1% o
 
 `train.py` trains a 30M-parameter DiT (`dim=512, n_blocks=8, n_heads=8`, 8,192 BPE vocabulary, length 256) for 45,000 steps (batch 64, 737M tokens) on Kaggle T4 x2 across the three MDLM ablation variants:
 
-| Run | Objective | Status (28 Nov) | Speed (T4) | Val PPL |
-|---|---|---|---|---|
-| `ts_cont` | Continuous-time SUBS (`T = 0`) | Done (45,000 / 45,000) | 32.8k tok/s | 5.901 (step 45k) |
-| `ts_disc` | Discrete-time SUBS (`T = 1000`) | Running session 2 (37k local; finishing) | 32.2k tok/s | 6.130 (step 36k) |
-| `ts_disc_nocarry` | Discrete-time D3PM, no carry-over (`T = 1000`) | Running session 2 (36.1k / 45k) | 18.6k tok/s | 6.101 (step 36k) |
+| Run | Objective | Status (28 Nov) | Speed (T4) | Hours | Final Val NELBO | Final Val PPL |
+|---|---|---|---|---:|---:|---:|
+| `ts_cont` | Continuous-time SUBS (`T = 0`) | Done (45,000 / 45,000) | 32.8k tok/s | 6.23 | 1.7751 | 5.901 |
+| `ts_disc` | Discrete-time SUBS (`T = 1000`) | Done (45,000 / 45,000) | 32–35.5k tok/s | 6.24 | 1.7816 | 5.939 |
+| `ts_disc_nocarry` | Discrete-time D3PM, no carry-over (`T = 1000`) | Done (45,000 / 45,000) | 18.7k tok/s | 11.01 | 1.7737 | 5.893 |
 
-`ts_disc_nocarry` runs at 18.6k tok/s on any T4 because `--no-carry-over` evaluates a second forward pass (`model(x0)`) every step for the `t = 0` reconstruction term in `diffusion.py`.
+`ts_disc_nocarry` runs at 18.7k tok/s (11.01 h vs 6.24 h) because `--no-carry-over` evaluates a second forward pass (`model(x0)`) every step for the `t = 0` reconstruction term in `diffusion.py`. All three variants finish within 0.8% of each other in validation perplexity at this scale (30M parameters, TinyStories, single seed). Note that each row reports its own training objective bound; evaluating all three under a shared continuous-time NELBO and printing samples from each checkpoint takes under a minute on a GPU.
 
 ## Differences from the paper
 
@@ -249,7 +249,7 @@ A bug in `score_by_masking` stopped the loop early, so repredict covered 98.1% o
 
 | Item | Who | Time |
 |---|---|---|
-| Pull Kaggle session 2, merge `ts_disc` and `ts_disc_nocarry`, sample all 3 TinyStories models | Rohaan | ~10 min after Kaggle finishes |
+| Sample the 3 finished TinyStories checkpoints and compare on one val NELBO | 3070 | ~1 min |
 | Finish the second seed (`_s2`, 375 shards) and send the shards | Partner, Kaggle | open |
 | Score the second seed | 3070 | about 1.5 h |
 | Contribution: re-predict remasking rule at matched entropy and NFE | Both | about 1 week |
