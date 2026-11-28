@@ -98,6 +98,8 @@ import os, glob, shutil
 from kaggle_secrets import UserSecretsClient
 tok = UserSecretsClient().get_secret("GH_TOKEN")
 !git clone -q https://{tok}@github.com/J0hnBloodborne/remdm-repro.git
+# The clone is saved in the version's output; remove the token from its .git/config.
+!git -C remdm-repro remote set-url origin https://github.com/J0hnBloodborne/remdm-repro.git
 %cd /kaggle/working/remdm-repro
 os.environ['REMDM_OUT'] = '/kaggle/working/runs'
 for f in glob.glob('/kaggle/input/**/samples/*/shard_*.pt', recursive=True):
