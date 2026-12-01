@@ -1,4 +1,4 @@
-# ReMDM reproduction: progress to 28 November 2026
+# ReMDM reproduction: progress to 1 December 2026
 
 This document records what the project did so far, the results, and what is left. It is the source for the reproduction section of the report.
 
@@ -6,12 +6,13 @@ Paper: *Remasking Discrete Diffusion Models with Inference-Time Scaling* (Wang e
 
 ## Summary
 
-- The first seed is complete: 2,460 shards of 40 samples, about 98,400 samples of 1,024 tokens. All first-seed scoring is done (`n = 5,000` headline and bf16 rows, `n = 2,000` sweep, `n = 1,000` T = 2,048 rows).
+- All 31 sampling jobs across both seeds are complete and scored: 2,835 shards of 40 samples (113,400 samples of 1,024 tokens).
 - ReMDM beats MDLM at matched entropy and near-matched compute. At every ReMDM setting we tested (`n = 2,000`), its MAUVE is 1.7 to 2.8 times that of MDLM with the same sample entropy, and the gain grows with T. Matching compute (`mdlm_T2048_p0.85`, NFE 806, `n = 1,000`) reaches MAUVE 0.283 against `remdm-loop_T1024_eta0.02` at 0.657 (NFE 955).
+- Second-seed (`_s2`, Kaggle T4 fp16, `n = 5,000`) agrees with seed 1 (Colab L4 bf16) to 0.01–0.12 Gen PPL and 0.001–0.006 nats entropy across all three T = 1,024 samplers. MAUVE across the two seeds is 0.050 ± 0.006 (MDLM), 0.103 ± 0.016 (FB), and 0.374 ± 0.009 (ReMDM-loop), keeping ReMDM-loop 7.5x above MDLM and 3.6x above FB.
 - The paper's Table 1 depends on a bf16 numerics bug in the official code. Its top-p filter computes a cumulative sum in bf16, and that sum stalls at about 0.78 to 0.85. On flat distributions the sum never reaches p = 0.9, so every token is kept and top-p has no effect. With these numerics, our MDLM and ReMDM rows reproduce Table 1 closely in entropy, Gen PPL and MAUVE. With correct fp64 top-p, entropy and Gen PPL are lower than the paper's.
 - Only `fb_T128_bf16` diverges from Table 1 (Gen PPL 46.5 against 42.8, MAUVE 0.033 against 0.064). Code and math checks show our `fb` matches the released `diffusion.py` `forward-backward` branch, whose expected remasks per token is fixed at about 1.0 for every T.
 - TinyStories from-scratch training and evaluation are complete: on a shared 4,096-block × 4-pass continuous-time SUBS NELBO, `ts_cont` scores 5.890, `ts_disc` 5.913, and `ts_disc_nocarry` 5.882 (all 45,000 steps on Kaggle T4 x2).
-- Left to do: merge and score the partner's second seed (`_s2`), build and evaluate the re-predict remasking contribution, and write the report.
+- Left to do: build and evaluate the re-predict remasking contribution, and write the final report.
 
 ## What we built
 
@@ -153,8 +154,22 @@ Findings from the Table 1 comparison:
 `fb_T128_bf16` matches the paper in entropy (5.448 vs 5.44), yet its Gen PPL is 3.7 higher (46.5 vs 42.8) and its MAUVE is half the paper's (0.033 vs 0.064). Checking `kuleshov-group/remdm` `diffusion.py` (lines 686–699, commit `f9df862`) rules out a porting bug:
 
 - **Code match:** In both `official_diffusion.py` and `samplers.py`, `forward-backward` and `remdm-cap` share the exact same update equations and differ only in `sigma`. Across all 128 steps at T = 128, `max |Δsigma| = 2.4e-6` and `max |Δp_unmask| = 3.6e-6`. Simulating the official code's bf16 rounding of `q_xs` and `q_xs_2` shifts expected remasks by less than 0.0001 (`0.9921` vs `0.9922`). Meanwhile `remdm-cap_T128_eta0.04_bf16` matches Table 1 Gen PPL exactly (42.5 vs 42.5).
-- **Constant total remasking:** Under $\sigma_t = (\alpha_s - \alpha_t)/\alpha_t$, the expected total remasks per token is $\sum_{i=1}^{T-1} \alpha_{t_i}\sigma_{t_i} = 1 - 1/T \approx 1.0$, independent of T (against 2.42 remasks/token for `ReMDM-cap` at T = 128, eta = 0.04, mostly late in generation). Our runs obey that math: at T = 128, FB trails ReMDM-cap in both bf16 and fp64, and in fp64 FB saturates by T = 512 (Gen PPL 32.7 -> 28.1 -> 27.5; MAUVE 0.061 -> 0.105 -> 0.087).
+- **Constant total remasking:** Under $\sigma_t = (\alpha_s - \alpha_t)/\alpha_t$, the expected total remasks per token is $\sum_{i=1}^{T-1} \alpha_{t_i}\sigma_{t_i} = 1 - 1/T \approx 1.0$, independent of T (against 2.42 remasks/token for `ReMDM-cap` at T = 128, eta = 0.04, mostly late in generation). Our runs obey that math: at T = 128, FB trails ReMDM-cap in both bf16 and fp64, and in fp64 FB's Gen PPL saturates by T = 512 (32.7 -> 28.1 -> 27.4–27.5; MAUVE 0.061 -> 0.105 -> 0.103 ± 0.016 across both seeds).
 - **Contrast with Table 1:** Paper Table 1 reports `MDLM+FB` beating `ReMDM-cap` at T = 128 (MAUVE 0.064 vs 0.057) and continuing to drop entropy (5.35 -> 5.28 -> 5.18) and Gen PPL (33.8 -> 28.6 -> 22.8) from T = 1,024 to T = 4,096 while MAUVE rises from 0.133 to 0.243. Because a continuous-time sampler with fixed 1.0 remasks/token converges by T = 1,024 (just as MDLM is flat above T = 1,024), the paper's Table 1 FB numbers do not match the scaling behavior of the released `forward-backward` branch. They are consistent with a predictor-corrector loop whose total remasking grows with T (for example, a fixed corrector step size). A direct 100-sample run of `official_diffusion.py`'s `forward-backward` on the 3070 can confirm this if needed.
+
+### Second seed and sampling variance (`T = 1,024, n = 5,000`)
+
+The partner completed all 375 second-seed shards on Kaggle T4 x2 (`fp16` backbone, `fp64` top-p; `kaggle_worker.py`, PR #7) and published them in `ahmadsaeedzaidi/remdm-second-seed-samples`. Scoring on the 3070 completed in 2 h 22 min on try 1 with zero crashes (`runs/scores/summary_s2_n5000.csv`):
+
+| Sampler (`T = 1,024, n = 5,000`) | Seed 1 MAUVE | Seed 2 MAUVE | Mean ± half-range | Seed 1 Gen PPL | Seed 2 Gen PPL | Seed 1 Ent | Seed 2 Ent |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| MDLM | 0.0443 | 0.0557 | 0.050 ± 0.006 | 36.21 | 36.22 | 5.320 | 5.314 |
+| FB | 0.0870 | 0.1185 | 0.103 ± 0.016 | 27.54 | 27.42 | 5.233 | 5.237 |
+| ReMDM-loop, eta 0.02 | 0.3830 | 0.3641 | 0.374 ± 0.009 | 21.82 | 21.83 | 5.245 | 5.245 |
+
+- **Cross-device precision agreement:** Gen PPL agrees within 0.01 to 0.12 points and entropy within 0.001 to 0.006 nats between Colab L4 (`bf16`) and Kaggle T4 (`fp16`), confirming T4 `fp16` sampling matches `bf16` closely.
+- **Sampling variance exceeds k-means variance:** Across two independent 5,000-sample draws, MAUVE shifts by 0.011 to 0.032 (half-range ±0.006 to ±0.016), larger than the 3-seed k-means std (0.001 to 0.014). That variance accounts for seed 1's slight apparent dip in FB MAUVE from T = 512 (0.105) to T = 1,024 (0.087; seed 2 gives 0.118).
+- **Headline ranking holds cleanly:** Across both seeds, ReMDM-loop beats MDLM by 6.5x to 8.6x (mean 7.5x) and beats FB by 3.1x to 4.4x (mean 3.6x).
 
 ## Matched-entropy comparison
 
@@ -193,7 +208,7 @@ Findings:
 - MDLM's MAUVE peaks at p = 0.85 at all three T. Lowering p alone helps MDLM, which is why the matched comparison is necessary.
 - At T = 512, eta 0.02 gives the highest MAUVE (0.444), above the paper's eta 0.04 (0.322).
 
-The k-means std of each MAUVE value is 0.001 to 0.017, small against these gaps. Sampling variance comes from the second seed, which is not scored yet.
+The k-means std of each MAUVE value is 0.001 to 0.017, and the second seed at `T = 1,024, n = 5,000` puts sampling half-range at ±0.006 to ±0.016, both small against these gaps.
 
 ### Compute (NFE) check at T = 2,048
 
@@ -254,15 +269,13 @@ Evaluated on the same 4,096 validation blocks × 4 passes (`runs/train/eval_summ
 
 | Item | Who | Time |
 |---|---|---|
-| Finish the second seed (`_s2`, 375 shards) and send the shards | Partner, Kaggle | open |
-| Score the second seed | 3070 | about 1.5 h |
 | Contribution: re-predict remasking rule at matched entropy and NFE | Both | about 1 week |
 | Write the report | Both | about 1 week |
 
 ## Where things are
 
 - Samples: `runs/samples/<job>/shard_*.pt`
-- Scores: `runs/scores/summary_first25.csv` (screening, n = 1,000), `summary_sweep_n2000.csv` (matched-entropy sweep, n = 2,000), `summary_bf16_n5000.csv` (official bf16, n = 5,000), `summary_headline_n5000.csv` (fp64 headline, n = 5,000), `summary_t2048_n1000.csv` and `summary_t2048_p085_n1000.csv` (T = 2,048, n = 1,000)
+- Scores: `runs/scores/summary_first25.csv` (screening, n = 1,000), `summary_sweep_n2000.csv` (matched-entropy sweep, n = 2,000), `summary_bf16_n5000.csv` (official bf16, n = 5,000), `summary_headline_n5000.csv` (fp64 headline, n = 5,000), `summary_s2_n5000.csv` (second seed, n = 5,000), `summary_t2048_n1000.csv` and `summary_t2048_p085_n1000.csv` (T = 2,048, n = 1,000)
 - Training checkpoints and logs: `runs/train/ts_cont/`, `ts_disc/`, `ts_disc_nocarry/`
 - Cached perplexity and MAUVE features: `runs/scores/ppl/`, `runs/scores/features/`
 - Logs: `runs/logs/`
