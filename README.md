@@ -87,7 +87,18 @@ The CLI driver runs every first-seed job, not only the jobs above. The RTX 3070 
 
 Kaggle runs the second-seed jobs (`mdlm_T1024_s2 fb_T1024_s2 remdm-loop_T1024_eta0.02_s2`), which no other device runs. The T4 computes in fp16 (no bf16); its outputs differ from bf16 by less than bf16 differs from fp32.
 
-Settings: GPU T4 x2, Internet on. Add a GitHub token (read-only, `remdm-repro` only) as a Kaggle secret named `GH_TOKEN`. Use "Save Version > Save & Run All" so it runs in the background for up to 12 hours.
+For the first session, the Kaggle CLI can upload a private notebook with the sampling code bundled from the local checkout. This workflow needs only the Kaggle credentials.
+
+```
+python kaggle_worker.py stage runs/kaggle --owner <kaggle-username>
+kaggle kernels push -p runs/kaggle --accelerator NvidiaTeslaT4 --timeout 43200
+```
+
+The notebook runs one batch-16 worker per T4. It puts completed shards in `runs/samples`, timings in `w0.log` and `w1.log`, and the session totals in `session.json`.
+
+All three second-seed jobs completed on Kaggle, with 125 shards (5,000 samples) per job. The final session exited successfully on both GPUs. Median times per 40-sample shard in the first session were 9.4 minutes for MDLM, 12.9 minutes for FB, and 15.2 minutes for ReMDM-loop, with batch size 16 fitting on each T4. The complete outputs are available in the private [Kaggle Dataset](https://www.kaggle.com/datasets/ahmadsaeedzaidi/remdm-second-seed-samples) and the [final notebook output](https://www.kaggle.com/code/ahmadsaeedzaidi/remdm-second-seed-t4x2-part-4). Dataset access can be granted through its sharing settings.
+
+For a notebook created in the browser, select GPU T4 x2, turn on internet access, and add a read-only GitHub token scoped to `remdm-repro` as a Kaggle secret named `GH_TOKEN`. Use "Save Version > Save & Run All" so it runs in the background for up to 12 hours.
 
 A new session starts empty. From the second session on, attach the previous version's output first (Add Input > Your Work > this notebook), so the cell restores the finished shards and does not compute them again.
 
