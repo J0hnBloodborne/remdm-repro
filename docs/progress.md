@@ -12,7 +12,8 @@ Paper: *Remasking Discrete Diffusion Models with Inference-Time Scaling* (Wang e
 - The paper's Table 1 depends on a bf16 numerics bug in the official code. Its top-p filter computes a cumulative sum in bf16, and that sum stalls at about 0.78 to 0.85. On flat distributions the sum never reaches p = 0.9, so every token is kept and top-p has no effect. With these numerics, our MDLM and ReMDM rows reproduce Table 1 closely in entropy, Gen PPL and MAUVE. With correct fp64 top-p, entropy and Gen PPL are lower than the paper's.
 - Only `fb_T128_bf16` diverges from Table 1 (Gen PPL 46.5 against 42.8, MAUVE 0.033 against 0.064). Code and math checks show our `fb` matches the released `diffusion.py` `forward-backward` branch, whose expected remasks per token is fixed at about 1.0 for every T.
 - TinyStories from-scratch training and evaluation are complete: on a shared 4,096-block × 4-pass continuous-time SUBS NELBO, `ts_cont` scores 5.890, `ts_disc` 5.913, and `ts_disc_nocarry` 5.882 (all 45,000 steps on Kaggle T4 x2).
-- Left to do: build and evaluate the re-predict remasking contribution, and write the final report.
+- Human OWT baseline (`n = 5,000`, `runs/scores/ppl/human_owt_valid_n5000.json`) scores Gen PPL 14.7 and entropy 5.438 (paper Table 1: 14.8 and 5.44), validating the reference split and scoring code.
+- Left to do: write the final report (all proposal technical items are done; a re-predict remasking sampler is optional bonus work).
 
 ## What we built
 
@@ -127,10 +128,11 @@ Our fp64 top-p is correct, so our samples are colder than the paper's. An earlie
 
 `samplers.nucleus_official_bf16` reproduces the official numerics. It pads each cumulative sum call to exactly 1,024 rows, so the CUDA kernel uses the same thread layout as the official call.
 
-Full comparison against Paper Table 1 at `n = 5,000` (`runs/scores/summary_bf16_n5000.csv` and `runs/scores/summary_headline_n5000.csv`):
+Full comparison against Paper Table 1 at `n = 5,000` (`runs/scores/ppl/human_owt_valid_n5000.json`, `runs/scores/summary_bf16_n5000.csv`, and `runs/scores/summary_headline_n5000.csv`):
 
 | Row (`n = 5,000`) | Paper MAUVE | bf16 MAUVE | fp64 MAUVE | Paper Gen PPL | bf16 Gen PPL | fp64 Gen PPL | Paper Ent | bf16 Ent | fp64 Ent |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Data (human OWT) | 1.000 | - | 1.000 | 14.8 | - | 14.7 | 5.44 | - | 5.438 |
 | AR (T=1024) | 0.760 | - | 0.700 | 12.1 | - | 12.0 | 5.22 | - | 5.206 |
 | MDLM T=128 | 0.015 | 0.015 | 0.024 | 61.5 | 60.0 | 42.3 | 5.52 | 5.508 | 5.378 |
 | FB T=128 | 0.064 | 0.033 | 0.061 | 42.8 | 46.5 | 32.7 | 5.44 | 5.448 | 5.302 |
@@ -224,6 +226,7 @@ At the same T, ReMDM uses more network passes than MDLM: 955 against 647 at T = 
 
 - Raising MDLM from 647 to 806 passes at p = 0.9 does not raise MAUVE (0.186 to 0.167).
 - MDLM at T = 2,048, p = 0.85 has more compute than at T = 1,024 and lower entropy than ReMDM-loop T = 1,024, yet reaches only 0.283 against 0.657 (about 0.22 interpolated to ReMDM's entropy, making ReMDM about 3 times better).
+- At `n = 2,000`, `remdm-cap_T512_eta0.02` (NFE 508, entropy 5.167, Gen PPL 20.5, MAUVE 0.444) also beats `mdlm_T1024_p0.85` (NFE 647, entropy 5.176, Gen PPL 25.6, MAUVE 0.278) while using 21% fewer network passes.
 - Therefore the NFE difference does not explain ReMDM's lead. Note that under fp64 top-p, `ReMDM-loop` at T = 2,048 (`eta = 0.02`) drops slightly from T = 1,024 (0.596 vs 0.657) as entropy falls to 5.171.
 
 ## Corruption diagnostic
@@ -242,7 +245,7 @@ A bug in `score_by_masking` stopped the loop early, so repredict covered 98.1% o
 
 ## Small-model training on TinyStories (issue #3)
 
-`train.py` trains a 30M-parameter DiT (`dim=512, n_blocks=8, n_heads=8`, 8,192 BPE vocabulary, length 256) for 45,000 steps (batch 64, 737M tokens) on Kaggle T4 x2 across the three MDLM ablation variants:
+`train.py` trains a 36.9M-parameter DiT (`dim=512, n_blocks=8, n_heads=8`, 8,192 BPE vocabulary, length 256) for 45,000 steps (batch 64, 737M tokens) on Kaggle T4 x2 across the three MDLM ablation variants:
 
 | Run | Objective | T4 hours | Cont. SUBS PPL (`T=0`) | Disc. SUBS PPL (`T=1000`) | `t=0` Recon NLL |
 |---|---|---:|---:|---:|---:|
@@ -255,7 +258,7 @@ Evaluated on the same 4,096 validation blocks × 4 passes (`runs/train/eval_summ
 - `ts_disc_nocarry` takes 1.76x the training time (11.01 h vs 6.24 h) because `--no-carry-over` evaluates a second forward pass (`model(x0)`) every step for the `t = 0` reconstruction term in `diffusion.py`.
 - For every checkpoint, the continuous-time bound is tighter than the discrete-time bound by 0.003 nats (about 0.017 ppl).
 - `ts_cont` and `ts_disc` never train on unmasked positions, so their raw `t = 0` reconstruction NLL stays at 0.28–0.29. `ts_disc_nocarry` trains that term directly and drives it to 0.0000.
-- All three checkpoints finish within 0.5% in validation perplexity on one seed at 30M parameters and generate coherent TinyStories passages under both MDLM and ReMDM-cap (`T = 256, p = 0.9`).
+- All three checkpoints finish within 0.5% in validation perplexity on one seed at 36.9M parameters and generate coherent TinyStories passages under both MDLM and ReMDM-cap (`T = 256, p = 0.9`).
 
 ## Differences from the paper
 
@@ -269,13 +272,13 @@ Evaluated on the same 4,096 validation blocks × 4 passes (`runs/train/eval_summ
 
 | Item | Who | Time |
 |---|---|---|
-| Contribution: re-predict remasking rule at matched entropy and NFE | Both | about 1 week |
-| Write the report | Both | about 1 week |
+| Write the final report (all proposal technical work is complete) | Both | about 1 week |
+| Optional bonus: re-predict remasking sampler at matched entropy and NFE | Both | optional |
 
 ## Where things are
 
 - Samples: `runs/samples/<job>/shard_*.pt`
-- Scores: `runs/scores/summary_first25.csv` (screening, n = 1,000), `summary_sweep_n2000.csv` (matched-entropy sweep, n = 2,000), `summary_bf16_n5000.csv` (official bf16, n = 5,000), `summary_headline_n5000.csv` (fp64 headline, n = 5,000), `summary_s2_n5000.csv` (second seed, n = 5,000), `summary_t2048_n1000.csv` and `summary_t2048_p085_n1000.csv` (T = 2,048, n = 1,000)
+- Scores: `runs/scores/ppl/human_owt_valid_n5000.json` (human baseline, n = 5,000), `runs/scores/summary_first25.csv` (screening, n = 1,000), `summary_sweep_n2000.csv` (matched-entropy sweep, n = 2,000), `summary_bf16_n5000.csv` (official bf16, n = 5,000), `summary_headline_n5000.csv` (fp64 headline, n = 5,000), `summary_s2_n5000.csv` (second seed, n = 5,000), `summary_t2048_n1000.csv` and `summary_t2048_p085_n1000.csv` (T = 2,048, n = 1,000), `diagnostic_500.json` (500-block corruption diagnostic)
 - Training checkpoints and logs: `runs/train/ts_cont/`, `ts_disc/`, `ts_disc_nocarry/`
 - Cached perplexity and MAUVE features: `runs/scores/ppl/`, `runs/scores/features/`
 - Logs: `runs/logs/`
