@@ -212,6 +212,106 @@ def sample(model, cfg, batch_size, generator, device="cuda", mask_id=MASK_ID, tr
 
 
 @torch.no_grad()
+def iter_sample(model, cfg, generator, device="cuda", mask_id=MASK_ID, fixed=None):
+    """Single-sequence streaming sampler yielding per-step unmask/remask diffs.
+
+    Matches sample(..., batch_size=1) bit-for-bit under the same seed when
+    fixed is None. When fixed=(init_ids, fixed_mask) is supplied, fixed
+    positions keep their initial tokens throughout sampling and noise removal.
+    """
+    L, T = cfg.length, cfg.steps
+    if fixed is not None:
+        init_ids, fixed_mask = fixed
+        fixed_mask = fixed_mask.to(device=device, dtype=torch.bool).view(1, L)
+        x = init_ids.to(device=device, dtype=torch.long).view(1, L).clone()
+        x = torch.where(fixed_mask, x, torch.full_like(x, mask_id))
+    else:
+        fixed_mask = None
+        x = torch.full((1, L), mask_id, dtype=torch.long, device=device)
+
+    hidden = None
+    fresh = False
+    nfe = 0
+    conf = torch.full((1, L), -float("inf"), device=device)
+    dt = (1 - EPS_T) / T
+    rdtype = torch.float64
+
+    def ensure_hidden():
+        nonlocal hidden, fresh, nfe
+        if not fresh:
+            hidden = model.hidden(x)
+            fresh = True
+            nfe += 1
+
+    for step_idx, t in enumerate(
+        torch.linspace(1, EPS_T, T + 1, dtype=torch.float32)[:-1].tolist(), start=1
+    ):
+        p_unmask, sigma = step_probs(cfg, t, dt)
+        masked = x == mask_id
+        u = torch.rand((1, L), device=device, dtype=rdtype, generator=generator)
+        if cfg.sampler == "remdm-conf":
+            eta = torch.softmax(conf, dim=-1)
+            eta = torch.where(masked, 0.0, eta)
+            sig = eta * conf_sigma_max(t, dt)
+            remask = ~masked & (u < sig)
+        else:
+            remask = ~masked & (u < sigma)
+        unmask = masked & (u < p_unmask)
+        if fixed_mask is not None:
+            unmask = unmask & ~fixed_mask
+            remask = remask & ~fixed_mask
+
+        unmasked_pairs = []
+        if unmask.any():
+            ensure_hidden()
+            bi, li = unmask.nonzero(as_tuple=True)
+            logits = model.logits(hidden[bi, li])
+            tok, ptok = nucleus_sample(logits, cfg.nucleus_p, cfg.precision, generator, mask_id)
+            x[bi, li] = tok
+            conf[bi, li] = -ptok.float()
+            unmasked_pairs = list(zip(li.tolist(), tok.tolist()))
+
+        remasked_pos = []
+        if remask.any():
+            remasked_pos = remask[0].nonzero(as_tuple=True)[0].tolist()
+            x[remask] = mask_id
+            conf[remask] = -float("inf")
+
+        if unmasked_pairs or remasked_pos:
+            fresh = False
+
+        yield {
+            "step": step_idx,
+            "t": float(t - dt),
+            "unmasked": unmasked_pairs,
+            "remasked": remasked_pos,
+            "nfe": nfe,
+            "masked": int((x == mask_id).sum().item()),
+            "x": x[0].clone(),
+        }
+
+    masked = x == mask_id
+    if fixed_mask is not None:
+        masked = masked & ~fixed_mask
+    if masked.any():
+        ensure_hidden()
+        bi, li = masked.nonzero(as_tuple=True)
+        logits = model.logits(hidden[bi, li])
+        logits[:, mask_id] = -float("inf")
+        tok = logits.argmax(-1)
+        x[bi, li] = tok
+        yield {
+            "step": T + 1,
+            "t": 0.0,
+            "unmasked": list(zip(li.tolist(), tok.tolist())),
+            "remasked": [],
+            "nfe": nfe,
+            "masked": int((x == mask_id).sum().item()),
+            "x": x[0].clone(),
+        }
+
+
+@torch.no_grad()
 def sample_ar(model, batch_size, generator, nucleus_p=0.9, length=1024, device="cuda",
               bos_id=50256, mask_id=MASK_ID):
     """Official _ar_sampler: BOS, 1022 sampled tokens, BOS. No KV cache."""
