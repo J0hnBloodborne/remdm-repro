@@ -414,6 +414,7 @@ def build_results_payload(runs_dir: Path) -> dict | None:
 
 GPT2_SPLIT_UTF8 = {
     447: "",
+    564: " ",
     246: "\u2018",
     247: "\u2019",
     250: "\u201c",

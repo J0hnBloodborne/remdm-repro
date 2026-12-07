@@ -97,10 +97,12 @@ export function renderTable1(data, metric = "mauve") {
   const legG = el("g", { transform: `translate(${margin.left}, 14)` });
   const legItems = [
     { label: "Paper Table 1", type: "paper" },
-    { label: "Ours bf16-official", type: "bf16" },
+    { label: "Ours bf16", type: "bf16" },
     { label: "Ours fp64", type: "fp64" },
-    { label: "Seed 1-2 range", type: "whisker" },
   ];
+  if (metric === "mauve") {
+    legItems.push({ label: "Seed 1-2 range", type: "whisker" });
+  }
   let lx = 0;
   for (const item of legItems) {
     if (item.type === "paper") {
@@ -247,14 +249,15 @@ export function renderTable1(data, metric = "mauve") {
   host.appendChild(svg);
 
   // Booktabs table
+  tableEl.className = "booktabs table1-compact";
   let html = `
     <thead>
       <tr class="superhead">
         <th rowspan="2">Method (n = 5,000)</th>
         <th colspan="3">Paper Table 1</th>
-        <th colspan="3">Ours bf16-official</th>
-        <th colspan="3">Ours fp64</th>
-        <th rowspan="2">Seed 1/2 MAUVE</th>
+        <th colspan="3">Our bf16</th>
+        <th colspan="3">Our fp64</th>
+        <th rowspan="2">Seed 1-2</th>
       </tr>
       <tr class="subhead">
         <th>MAUVE</th><th>PPL</th><th>Ent</th>
@@ -272,8 +275,11 @@ export function renderTable1(data, metric = "mauve") {
     const s12 = r.seed_summary
       ? `${fmt(r.seed_summary.mauve_mean, 3)} ± ${fmt(r.seed_summary.mauve_half_range, 3)}`
       : "-";
+    const shortRow = r.label
+      .replace("Data (human OWT)", "Human OWT")
+      .replace(", eta=", " η=");
     html += `<tr class="${cls.join(" ")}">
-      <td><span class="series-dot" style="background:${color}"></span>${escHtml(r.label)}</td>
+      <td><span class="series-dot" style="background:${color}"></span>${escHtml(shortRow)}</td>
       <td class="num">${fmt(r.paper?.mauve, 3)}</td>
       <td class="num">${fmt(r.paper?.gen_ppl, 1)}</td>
       <td class="num">${fmt(r.paper?.entropy, 2)}</td>
@@ -373,18 +379,20 @@ function renderMatchedScatter(me, metric) {
       ]);
       svg.appendChild(c);
     });
-    const last = pts[pts.length - 1];
-    const dyOffset = tKey === "128" ? 13 : tKey === "512" ? 4 : -8;
-    svg.appendChild(
-      el("text", {
-        x: Math.min(m.left + iw - 4, sx(last.entropy) + 5),
-        y: sy(last[metric]) + dyOffset,
-        "text-anchor": sx(last.entropy) > m.left + iw - 72 ? "end" : "start",
-        "font-size": 10.5,
-        fill: "#475569",
-      }, `MDLM T=${tKey}`)
-    );
   }
+
+  // Clean in-plot legend box in top-left empty region (avoids overlapping curve labels in both modes)
+  const lgX = m.left + 10;
+  const lgY = m.top + 10;
+  svg.appendChild(el("rect", { x: lgX, y: lgY, width: 146, height: 60, rx: 3, fill: "#ffffff", "fill-opacity": 0.92, stroke: "#DCE2EA" }));
+  [
+    { label: "MDLM T=1024", dash: null, w: 2.2, y: lgY + 15 },
+    { label: "MDLM T=512", dash: "6 3", w: 1.7, y: lgY + 33 },
+    { label: "MDLM T=128", dash: "2 3", w: 1.7, y: lgY + 51 },
+  ].forEach((it) => {
+    svg.appendChild(el("line", { x1: lgX + 10, y1: it.y - 3, x2: lgX + 34, y2: it.y - 3, stroke: SERIES_COLOR.mdlm, "stroke-width": it.w, "stroke-dasharray": it.dash }));
+    svg.appendChild(el("text", { x: lgX + 42, y: it.y, "font-size": 10.5, fill: "#475569" }, it.label));
+  });
 
   // ReMDM-cap T=512 curve connecting eta 0.04..0.01
   const t512Pts = me.remdm_points.filter((p) => p.T === 512).sort((a, b) => a.entropy - b.entropy);
@@ -453,18 +461,33 @@ function renderMatchedScatter(me, metric) {
     ]);
     svg.appendChild(marker);
 
-    // Direct callout labels for key ReMDM points
+    // Non-overlapping direct labels for ReMDM series
     if (pt.job === "remdm-loop_T1024_eta0.02") {
       svg.appendChild(
-        el("text", { x: x + 9, y: y + (metric === "mauve" ? 4 : -8), "font-size": 11, "font-weight": 600, fill: SERIES_COLOR.remdm }, "ReMDM-loop T=1024")
+        el("text", {
+          x: x + 10,
+          y: metric === "mauve" ? y + 4 : y + 14,
+          "font-size": 11,
+          "font-weight": 600,
+          fill: SERIES_COLOR.remdm,
+        }, "ReMDM-loop T=1024")
       );
-    } else if (pt.job === "remdm-cap_T512_eta0.02") {
+    } else if (pt.job === "remdm-cap_T512_eta0.02" && metric === "mauve") {
       svg.appendChild(
-        el("text", { x: x - 6, y: y + (metric === "mauve" ? -10 : 16), "text-anchor": "middle", "font-size": 10.5, "font-weight": 600, fill: SERIES_COLOR.remdm }, "ReMDM-cap T=512 (eta=0.01..0.04)")
+        el("text", { x: x - 4, y: y - 12, "text-anchor": "middle", "font-size": 10.5, "font-weight": 600, fill: SERIES_COLOR.remdm }, "ReMDM-cap T=512 (eta=0.01..0.04)")
+      );
+    } else if (pt.job === "remdm-cap_T512_eta0.03" && metric === "gen_ppl") {
+      svg.appendChild(
+        el("text", { x: x + 10, y: y + 20, "text-anchor": "start", "font-size": 10.5, "font-weight": 600, fill: SERIES_COLOR.remdm }, "ReMDM-cap T=512")
       );
     } else if (pt.job === "remdm-cap_T128_eta0.04") {
       svg.appendChild(
-        el("text", { x: x + 8, y: y + (metric === "mauve" ? -6 : 4), "font-size": 10.5, fill: SERIES_COLOR.remdm }, "ReMDM-cap T=128")
+        el("text", {
+          x: x + 9,
+          y: metric === "mauve" ? y - 6 : y + 14,
+          "font-size": 10.5,
+          fill: SERIES_COLOR.remdm,
+        }, "ReMDM-cap T=128")
       );
     }
   }

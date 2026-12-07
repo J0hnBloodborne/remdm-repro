@@ -166,11 +166,11 @@ function formatPaneTitle(sideLabel, paneMeta) {
   if (!paneMeta) return sideLabel;
   const parts = [paneMeta.sampler];
   if (ETA_SAMPLERS.has(paneMeta.sampler)) {
-    parts.push(`eta=${Number(paneMeta.eta).toFixed(2)}`);
+    parts.push(`η=${Number(paneMeta.eta)}`);
   }
-  parts.push(`p=${Number(paneMeta.nucleus_p).toFixed(2)}`);
-  parts.push(paneMeta.precision);
-  return `${sideLabel}: ${parts.join(", ")}`;
+  parts.push(`p=${Number(paneMeta.nucleus_p)}`);
+  parts.push(paneMeta.precision === "bf16-official" ? "bf16" : paneMeta.precision);
+  return `${sideLabel}: ${parts.join(" · ")}`;
 }
 
 function updateHardwarePill(busy = false) {
@@ -373,7 +373,7 @@ function renderPaneDom(pane, run, snap) {
       node.textContent = "";
     } else {
       const display = tok === EOS_GLYPH ? (i === 0 ? `${EOS_GLYPH} ` : `${EOS_GLYPH}\n`) : tok;
-      if (changes >= 2 && !isPinned && display.length > 0) {
+      if (changes >= 3 && !isPinned && display.length > 0) {
         node.textContent = display;
         const sup = document.createElement("sup");
         sup.className = "tok-edits";
