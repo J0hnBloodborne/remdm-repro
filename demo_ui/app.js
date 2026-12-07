@@ -244,12 +244,14 @@ function computeTextEntropy(tokens) {
 function reconstructPane(run, pane, upToIdx) {
   const L = run.meta.length;
   const tokens = new Array(L).fill(null);
-  const editCount = new Uint16Array(L);
+  const lastUnmaskedText = new Array(L).fill(null);
+  const wordChanges = new Uint16Array(L);
   const history = Array.from({ length: L }, () => []);
 
   for (const pos of run.fixedSet) {
     const piece = run.initialMap.get(pos) ?? "";
     tokens[pos] = piece;
+    lastUnmaskedText[pos] = piece;
     history[pos].push({ step: 0, kind: "pinned", text: piece });
   }
 
@@ -269,12 +271,19 @@ function reconstructPane(run, pane, upToIdx) {
     const isCurrent = fi === limit - 1;
 
     for (const [pos, piece] of pData.changes) {
-      const priorUnmasks = history[pos].filter((e) => e.kind === "unmask" || e.kind === "revise").length;
-      const kind = priorUnmasks === 0 ? "unmask" : "revise";
+      const prevHistText = history[pos].reduce((acc, ev) => (ev.text !== null ? ev.text : acc), null);
+      let kind;
+      if (prevHistText === null) kind = "unmask";
+      else if (prevHistText === piece) kind = "kept";
+      else kind = "revise";
       history[pos].push({ step: frame.step, kind, text: piece });
+
       if (withinView) {
+        if (lastUnmaskedText[pos] !== null && lastUnmaskedText[pos] !== piece) {
+          wordChanges[pos] += 1;
+        }
         tokens[pos] = piece;
-        editCount[pos] += 1;
+        lastUnmaskedText[pos] = piece;
         if (isCurrent) freshSet.add(pos);
       }
     }
@@ -300,7 +309,7 @@ function reconstructPane(run, pane, upToIdx) {
 
   return {
     tokens,
-    editCount,
+    wordChanges,
     history,
     freshSet,
     remaskingSet,
@@ -323,7 +332,7 @@ function renderPaneDom(pane, run, snap) {
     const isPinned = run.fixedSet.has(i);
     const isRemasking = snap.remaskingSet.has(i);
     const isFresh = snap.freshSet.has(i);
-    const edits = snap.editCount[i];
+    const changes = snap.wordChanges[i];
     const tok = snap.tokens[i];
     const isSel = Boolean(activeSel && activeSel.pane === pane && activeSel.pos === i);
 
@@ -334,7 +343,7 @@ function renderPaneDom(pane, run, snap) {
       kind = "remasking";
     } else if (tok === null) {
       kind = "mask";
-    } else if (edits >= 2) {
+    } else if (changes >= 1) {
       kind = isFresh ? "revised-fresh" : "revised";
     } else if (isFresh) {
       kind = "fresh";
@@ -342,7 +351,7 @@ function renderPaneDom(pane, run, snap) {
       kind = "settled";
     }
 
-    const sig = `${kind}|${edits}|${isSel ? 1 : 0}|${tok ?? ""}`;
+    const sig = `${kind}|${changes}|${isSel ? 1 : 0}|${tok ?? ""}`;
     if (sigs[i] === sig) continue;
     sigs[i] = sig;
 
@@ -364,11 +373,11 @@ function renderPaneDom(pane, run, snap) {
       node.textContent = "";
     } else {
       const display = tok === EOS_GLYPH ? (i === 0 ? `${EOS_GLYPH} ` : `${EOS_GLYPH}\n`) : tok;
-      if (edits >= 2 && !isPinned) {
+      if (changes >= 2 && !isPinned && display.length > 0) {
         node.textContent = display;
         const sup = document.createElement("sup");
         sup.className = "tok-edits";
-        sup.textContent = String(edits);
+        sup.textContent = String(changes);
         node.appendChild(sup);
       } else {
         node.textContent = display;
@@ -419,6 +428,8 @@ function renderInspector() {
         html += `<span class="insp-chip insp-unmask"${dim}>s${ev.step} unmasked${txt}</span>`;
       } else if (ev.kind === "remask") {
         html += `<span class="insp-chip insp-remask"${dim}>s${ev.step} remasked</span>`;
+      } else if (ev.kind === "kept") {
+        html += `<span class="insp-chip insp-kept"${dim}>s${ev.step} kept${txt}</span>`;
       } else {
         html += `<span class="insp-chip insp-revise"${dim}>s${ev.step} revised${txt}</span>`;
       }
@@ -437,8 +448,8 @@ function collectRevisedTokens() {
   for (const pane of panes) {
     const snap = state.lastReconstructed[pane];
     if (!snap) continue;
-    for (let i = 0; i < snap.editCount.length; i++) {
-      if (snap.editCount[i] >= 2) out.push({ pane, pos: i, edits: snap.editCount[i] });
+    for (let i = 0; i < snap.wordChanges.length; i++) {
+      if (snap.wordChanges[i] >= 1) out.push({ pane, pos: i, edits: snap.wordChanges[i] });
     }
   }
   out.sort((a, b) => b.edits - a.edits || a.pos - b.pos);

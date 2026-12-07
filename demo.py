@@ -412,6 +412,15 @@ def build_results_payload(runs_dir: Path) -> dict | None:
     }
 
 
+GPT2_SPLIT_UTF8 = {
+    447: "",
+    246: "\u2018",
+    247: "\u2019",
+    250: "\u201c",
+    251: "\u201d",
+}
+
+
 class TokenizerAdapter:
     """Uniform encode and cached per-token piece decoding for GPT-2 and TinyStories BPE."""
 
@@ -420,6 +429,8 @@ class TokenizerAdapter:
         self._tok = raw_tok
         self.eos_id = eos_id
         self._cache: dict[int, str] = {eos_id: EOS_GLYPH}
+        if kind == "mdlm-owt":
+            self._cache.update(GPT2_SPLIT_UTF8)
 
     def encode(self, text: str) -> list[int]:
         if not text:
@@ -1057,14 +1068,14 @@ def record_preset_replays(runs_dir: Path = DEFAULT_RUNS_DIR, ui_dir: Path = DEFA
         {
             "id": "owt_fp64_vs_bf16",
             "title": "OWT: fp64 vs bf16-official",
-            "subtitle": "mdlm-owt, L=256, T=128, top-p cumsum stall",
+            "subtitle": "mdlm-owt, L=256, T=128, unconditional top-p stall",
             "request": {
                 "mode": "compare",
                 "model": "mdlm-owt",
                 "length": 256,
                 "steps": 128,
                 "seed": 12,
-                "start_text": "The city council approved a plan to rebuild the central library",
+                "start_text": "",
                 "end_text": "",
                 "left": {"sampler": "mdlm", "eta": 0.0, "nucleus_p": 0.9, "precision": "fp64"},
                 "right": {"sampler": "mdlm", "eta": 0.0, "nucleus_p": 0.9, "precision": "bf16-official"},

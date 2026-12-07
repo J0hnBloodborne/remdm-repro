@@ -627,12 +627,13 @@ textarea:focus-visible,
 }
 
 .tok-revised {
-  background: var(--revised-bg);
+  background: #fffbeb;
   border-bottom: 2px solid var(--revised-rule);
   padding: 0 1px;
 }
 
 .tok-revised.tok-fresh {
+  background: var(--revised-bg);
   color: var(--revised-ink);
 }
 
@@ -810,6 +811,12 @@ textarea:focus-visible,
 .insp-pin {
   background: var(--pinned-bg);
   color: var(--pinned-ink);
+}
+
+.insp-kept {
+  background: var(--surface);
+  color: var(--ink-secondary);
+  border: 1px solid var(--border);
 }
 
 .insp-arrow {
