@@ -14,7 +14,8 @@ Reimplementation of *Remasking Discrete Diffusion Models with Inference-Time Sca
 | `score.py` | Generative perplexity, entropy and MAUVE for finished jobs |
 | `diagnose.py` | Corruption diagnostic: which signal detects wrong tokens (ROC AUC) |
 | `data.py` | OpenWebText validation blocks and TinyStories tokenizer and blocks |
-| `tests/` | Sampler tests against a literal port of the official step formulas |
+| `demo.py`, `demo_ui/` | Local FastAPI demo UI for live token-level diffusion, infilling, replays, and SVG results |
+| `tests/` | Sampler and demo backend tests |
 
 All outputs go to `runs/`, or to the folder in the environment variable `REMDM_OUT`.
 
@@ -160,3 +161,16 @@ python diagnose.py --blocks 500  # corruption diagnostic, about 30 GPU-minutes
 ```
 
 Results go to `runs/scores/summary.csv`.
+
+## Interactive demo
+
+Run the local web demo (binds to `127.0.0.1:8000` by default; pass `--port 8765` if 8000 is in use):
+
+```
+python demo.py                          # live GPU sampler + interactive results
+python demo.py --no-gpu                 # CPU laptop mode using saved replays and snapshot
+python demo.py --export-data            # refresh demo_ui/results_snapshot.json from runs/
+python demo.py --record-replays         # re-record the 3 preset traces in demo_ui/replays/
+```
+
+The Sampler tab streams single or side-by-side Compare runs (`mdlm-owt` and `ts_cont`) with optional prefix/suffix middle infilling, timeline scrubbing, and per-token unmask/remask edit trails. The Results tab renders all measured Table 1, matched-entropy, NFE, corruption diagnostic, and TinyStories ablation figures offline in SVG.
