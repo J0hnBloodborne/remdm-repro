@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ReMDM Lab</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">
+      <span class="brand-title">ReMDM Lab</span>
+      <span class="brand-meta">arXiv:2503.00307</span>
+    </div>
+    <nav class="topbar-nav" aria-label="Primary views">
+      <button type="button" class="nav-tab is-active" data-tab="sampler" aria-selected="true">Sampler</button>
+      <button type="button" class="nav-tab" data-tab="results" aria-selected="false">Results</button>
+    </nav>
+    <div class="topbar-status">
+      <span id="hw-pill" class="hw-pill" title="Runtime compute status">
+        <span class="hw-dot" aria-hidden="true"></span>
+        <span id="hw-pill-text">Checking runtime...</span>
+      </span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- SAMPLER VIEW -->
+    <section id="view-sampler" class="view view-sampler is-active" aria-label="Interactive diffusion sampler">
+      <aside class="control-rail" aria-label="Sampler controls">
+        <div class="rail-section">
+          <div class="field-row">
+            <span class="field-label">Mode</span>
+            <div class="seg-group" role="group" aria-label="Display mode">
+              <button type="button" class="seg-btn is-active" data-mode="compare">Compare</button>
+              <button type="button" class="seg-btn" data-mode="single">Single</button>
+            </div>
+          </div>
+
+          <label class="field">
+            <span class="field-label">Model</span>
+            <select id="ctrl-model">
+              <option value="ts_cont">TinyStories (36.9M)</option>
+              <option value="mdlm-owt">MDLM OpenWebText (169.6M)</option>
+            </select>
+          </label>
+
+          <div class="field-grid-3">
+            <label class="field">
+              <span class="field-label">Length</span>
+              <select id="ctrl-length">
+                <option value="256">256</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field-label">Steps T</span>
+              <input id="ctrl-steps" type="number" min="32" max="1024" step="32" value="256">
+            </label>
+            <label class="field">
+              <span class="field-label">Seed</span>
+              <input id="ctrl-seed" type="number" min="0" max="999999" step="1" value="42">
+            </label>
+          </div>
+        </div>
+
+        <div class="rail-section" id="pane-ctrl-left">
+          <div class="section-head">
+            <span class="section-title">Left sampler</span>
+          </div>
+          <label class="field">
+            <select id="left-sampler">
+              <option value="mdlm" selected>MDLM</option>
+              <option value="remdm-cap">ReMDM-cap</option>
+              <option value="remdm-loop">ReMDM-loop</option>
+              <option value="fb">Forward-Backward (FB)</option>
+              <option value="remdm-conf">ReMDM-conf</option>
+              <option value="remdm-rescale">ReMDM-rescale</option>
+            </select>
+          </label>
+          <div class="field-grid-3">
+            <label class="field">
+              <span class="field-label">eta</span>
+              <input id="left-eta" type="number" min="0" max="1" step="0.01" value="0.00" disabled>
+            </label>
+            <label class="field">
+              <span class="field-label">top-p</span>
+              <input id="left-p" type="number" min="0.05" max="1" step="0.05" value="0.90">
+            </label>
+            <label class="field">
+              <span class="field-label">Precision</span>
+              <select id="left-precision">
+                <option value="fp64" selected>fp64</option>
+                <option value="bf16-official">bf16-official</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div class="rail-section" id="pane-ctrl-right">
+          <div class="section-head">
+            <span class="section-title">Right sampler</span>
+          </div>
+          <label class="field">
+            <select id="right-sampler">
+              <option value="mdlm">MDLM</option>
+              <option value="remdm-cap" selected>ReMDM-cap</option>
+              <option value="remdm-loop">ReMDM-loop</option>
+              <option value="fb">Forward-Backward (FB)</option>
+              <option value="remdm-conf">ReMDM-conf</option>
+              <option value="remdm-rescale">ReMDM-rescale</option>
+            </select>
+          </label>
+          <div class="field-grid-3">
+            <label class="field">
+              <span class="field-label">eta</span>
+              <input id="right-eta" type="number" min="0" max="1" step="0.01" value="0.04">
+            </label>
+            <label class="field">
+              <span class="field-label">top-p</span>
+              <input id="right-p" type="number" min="0.05" max="1" step="0.05" value="0.90">
+            </label>
+            <label class="field">
+              <span class="field-label">Precision</span>
+              <select id="right-precision">
+                <option value="fp64" selected>fp64</option>
+                <option value="bf16-official">bf16-official</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div class="rail-section">
+          <div class="section-head">
+            <span class="section-title">Prompt / Infilling</span>
+            <button type="button" id="btn-clear-prompts" class="text-btn">Clear</button>
+          </div>
+          <label class="field">
+            <span class="field-label">Start text (pinned at prefix)</span>
+            <textarea id="ctrl-start" rows="2" placeholder="Optional opening words..."></textarea>
+          </label>
+          <label class="field">
+            <span class="field-label">End text (pinned at suffix)</span>
+            <textarea id="ctrl-end" rows="2" placeholder="Optional ending for middle infilling..."></textarea>
+          </label>
+        </div>
+
+        <div class="rail-section rail-actions">
+          <button type="button" id="btn-generate" class="btn-primary">Generate</button>
+          <button type="button" id="btn-stop" class="btn-secondary" disabled>Stop</button>
+        </div>
+        <div id="rail-message" class="rail-message" role="status" aria-live="polite"></div>
+
+        <div class="rail-section rail-replays">
+          <div class="section-head">
+            <span class="section-title">Saved Replays</span>
+          </div>
+          <div id="replay-list" class="replay-list"></div>
+        </div>
+      </aside>
+
+      <div class="stage">
+        <div class="telemetry-bar">
+          <div class="telemetry-left">
+            <span class="tele-item">Step <strong id="tele-step">0 / 0</strong></span>
+            <span class="tele-sep">|</span>
+            <span class="tele-item">t = <strong id="tele-t">1.000</strong></span>
+            <span class="tele-sep">|</span>
+            <span class="tele-item" id="tele-source">Idle</span>
+          </div>
+          <div class="token-legend" aria-label="Token state legend">
+            <span class="legend-item"><span class="swatch swatch-mask"></span>Masked</span>
+            <span class="legend-item"><span class="swatch swatch-fresh"></span>Unmasked</span>
+            <span class="legend-item"><span class="swatch swatch-remasking"></span>Remasking</span>
+            <span class="legend-item"><span class="swatch swatch-revised"></span>Revised<sup>2</sup></span>
+            <span class="legend-item"><span class="swatch swatch-pinned"></span>Pinned</span>
+          </div>
+        </div>
+
+        <div id="panes-grid" class="panes-grid is-compare">
+          <article class="diff-pane" id="pane-left">
+            <header class="pane-header">
+              <span id="pane-left-title" class="pane-title">Left</span>
+              <div id="pane-left-stats" class="pane-stats"></div>
+            </header>
+            <div id="pane-left-canvas" class="token-canvas" tabindex="0" aria-label="Left sequence canvas"></div>
+          </article>
+
+          <article class="diff-pane" id="pane-right">
+            <header class="pane-header">
+              <span id="pane-right-title" class="pane-title">Right</span>
+              <div id="pane-right-stats" class="pane-stats"></div>
+            </header>
+            <div id="pane-right-canvas" class="token-canvas" tabindex="0" aria-label="Right sequence canvas"></div>
+          </article>
+        </div>
+
+        <div class="scrubber-bar" aria-label="Timeline scrubber">
+          <div class="transport-controls">
+            <button type="button" id="btn-first" class="icon-btn" title="First step (Home)" aria-label="First step">|&lt;</button>
+            <button type="button" id="btn-prev" class="icon-btn" title="Previous step (Left arrow)" aria-label="Previous step">&lt;</button>
+            <button type="button" id="btn-play" class="icon-btn btn-play" title="Play or pause (Space)" aria-label="Play">Play</button>
+            <button type="button" id="btn-next" class="icon-btn" title="Next step (Right arrow)" aria-label="Next step">&gt;</button>
+            <button type="button" id="btn-last" class="icon-btn" title="Final step (End)" aria-label="Final step">&gt;|</button>
+          </div>
+          <div class="speed-group" role="group" aria-label="Playback speed">
+            <button type="button" class="speed-btn" data-speed="1">1x</button>
+            <button type="button" class="speed-btn is-active" data-speed="3">3x</button>
+            <button type="button" class="speed-btn" data-speed="10">10x</button>
+          </div>
+          <input id="scrubber-range" class="scrubber-range" type="range" min="0" max="0" value="0" aria-label="Diffusion step">
+          <span id="scrubber-readout" class="scrubber-readout">0 / 0</span>
+        </div>
+
+        <div class="inspector-bar" aria-live="polite">
+          <div id="inspector-content" class="inspector-content">
+            Hover or click any token to inspect its unmask and remask history.
+          </div>
+          <button type="button" id="btn-next-revised" class="text-btn" hidden>Inspect revised token</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- RESULTS VIEW -->
+    <section id="view-results" class="view view-results" aria-label="Measured reproduction results">
+      <div class="subtab-bar">
+        <div class="subtab-nav" role="tablist" aria-label="Result figures">
+          <button type="button" class="subtab-btn is-active" role="tab" data-subtab="table1" aria-selected="true">Table 1 &amp; Precision</button>
+          <button type="button" class="subtab-btn" role="tab" data-subtab="matched" aria-selected="false">Matched Entropy &amp; NFE</button>
+          <button type="button" class="subtab-btn" role="tab" data-subtab="diagnostic" aria-selected="false">Corruption Diagnostic</button>
+          <button type="button" class="subtab-btn" role="tab" data-subtab="tinystories" aria-selected="false">TinyStories Ablation</button>
+        </div>
+        <span id="results-source-badge" class="results-source"></span>
+      </div>
+
+      <div class="results-body">
+        <!-- Sub-tab 1: Table 1 & Precision -->
+        <div id="subtab-table1" class="subtab-panel is-active">
+          <div class="figure-header">
+            <div>
+              <h2>Table 1 Reproduction and bf16 Top-p Numerics</h2>
+              <p class="figure-caption">
+                OpenWebText generation at n = 5,000 (1,024 tokens). Official bf16 cumulative sum stalls below p = 0.9 on flat early steps; fp64 restores true nucleus truncation. Error bars at T = 1,024 show Seed 1 / Seed 2 range.
+              </p>
+            </div>
+            <div class="seg-group" id="table1-metric-toggle" role="group" aria-label="Table 1 chart metric">
+              <button type="button" class="seg-btn is-active" data-metric="mauve">MAUVE</button>
+              <button type="button" class="seg-btn" data-metric="gen_ppl">Gen PPL</button>
+              <button type="button" class="seg-btn" data-metric="entropy">Entropy</button>
+            </div>
+          </div>
+          <div class="results-split-table1">
+            <div class="chart-frame">
+              <div id="chart-table1" class="svg-host"></div>
+            </div>
+            <div class="table-frame">
+              <table id="table-table1" class="booktabs"></table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-tab 2: Matched Entropy & NFE -->
+        <div id="subtab-matched" class="subtab-panel">
+          <div class="figure-header">
+            <div>
+              <h2>Matched-Entropy Frontier and Compute (NFE) Check</h2>
+              <p class="figure-caption">
+                At every tested setting (n = 2,000, fp64 top-p), ReMDM sits 1.7x to 2.8x above MDLM interpolated to the exact same unigram entropy. Adding extra MDLM steps up to T = 2,048 does not close the gap.
+              </p>
+            </div>
+            <div class="seg-group" id="matched-metric-toggle" role="group" aria-label="Matched entropy y-axis">
+              <button type="button" class="seg-btn is-active" data-metric="mauve">MAUVE</button>
+              <button type="button" class="seg-btn" data-metric="gen_ppl">Gen PPL</button>
+            </div>
+          </div>
+          <div class="results-split-even">
+            <div class="chart-frame">
+              <div class="frame-title">Quality vs Entropy (n = 2,000, fp64)</div>
+              <div id="chart-matched" class="svg-host"></div>
+            </div>
+            <div class="chart-frame">
+              <div class="frame-title">Matched-Compute NFE Comparison</div>
+              <div id="chart-nfe" class="svg-host"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-tab 3: Corruption Diagnostic -->
+        <div id="subtab-diagnostic" class="subtab-panel">
+          <div class="figure-header">
+            <div>
+              <h2>Corruption Diagnostic on OWT Validation Blocks</h2>
+              <p class="figure-caption">
+                500 validation blocks (511,000 tokens) with 5% random unigram token replacements scored by mdlm-owt under three confidence signals.
+              </p>
+            </div>
+          </div>
+          <div class="results-split-diag">
+            <div class="chart-frame">
+              <div class="frame-title">ROC AUC for Detecting Corrupted Tokens</div>
+              <div id="chart-diagnostic" class="svg-host"></div>
+            </div>
+            <div class="prose-panel">
+              <h3>Why raw unmasked logits lag behind re-prediction</h3>
+              <p>
+                Under SUBS carry-over parameterization, the denoiser loss applies only to masked positions. Unmasked input tokens copy directly to the output distribution and never receive gradient updates during training, leaving raw unmasked logits at 0.789 AUROC.
+              </p>
+              <p>
+                ReMDM-conf stores each token's confidence at the earlier step when it was first unmasked under partial context (0.925 AUROC). That confidence becomes stale once the rest of the sentence fills in.
+              </p>
+              <p>
+                Re-masking a sparse 2% subset and re-evaluating the denoiser with 98% visible context brings detection accuracy to 0.993 AUROC.
+              </p>
+              <table id="table-diagnostic" class="booktabs compact-table"></table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-tab 4: TinyStories Ablation -->
+        <div id="subtab-tinystories" class="subtab-panel">
+          <div class="figure-header">
+            <div>
+              <h2>From-Scratch TinyStories Objective Ablation (36.9M DiT)</h2>
+              <p class="figure-caption">
+                Three 36.9M-parameter diffusion models trained for 45,000 steps (737M tokens, length 256, 8,192 BPE vocab) on Kaggle T4 x2 and evaluated on the same 4,096 validation blocks x 4 passes.
+              </p>
+            </div>
+          </div>
+          <div class="results-split-ts">
+            <div class="chart-frame">
+              <div class="frame-title">Validation Perplexity over 45,000 Steps</div>
+              <div id="chart-tinystories" class="svg-host"></div>
+            </div>
+            <div class="prose-panel">
+              <table id="table-tinystories" class="booktabs compact-table"></table>
+              <ul class="finding-list">
+                <li><strong>Final perplexity:</strong> All three runs converge within 0.5% on the shared continuous SUBS bound (5.882 to 5.913).</li>
+                <li><strong>Continuous vs discrete bound:</strong> Continuous-time SUBS is tighter by 0.003 nats (0.017 PPL) on every checkpoint.</li>
+                <li><strong>Carry-over cost and t = 0 term:</strong> Removing carry-over adds a second forward pass per step (1.76x wall time: 11.01 h vs 6.24 h) and drives t = 0 reconstruction NLL from 0.28 down to 0.0000.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="chart-tooltip" class="chart-tooltip" hidden></div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
