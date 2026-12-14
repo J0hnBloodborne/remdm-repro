@@ -798,6 +798,7 @@ def test_model_registry_discovery_and_custom_checkpoints(tmp_path):
         "remdm-conf",
         "remdm-loop",
         "fb",
+        "remdm-repredict",
     ]
     assert status["precisions"] == list(demo.VALID_PRECISIONS) == [
         "fp64",
