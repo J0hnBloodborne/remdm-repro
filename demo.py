@@ -34,6 +34,22 @@ DEFAULT_UI_DIR = ROOT / "demo_ui"
 VALID_PRECISIONS = ("fp64", "fp32", "bf16-official")
 EOS_GLYPH = "\u00b6"  # typographic pilcrow rendered for EOS/BOS markers
 
+# Samplers whose schedule is steered by (t_on, t_off, alpha_on).
+SCHEDULE_SAMPLERS = ("remdm-loop", "remdm-rescale", "remdm-repredict")
+
+TS_OBJECTIVE_LABELS = {
+    "continuous": "Continuous SUBS",
+    "discrete": "Discrete SUBS",
+    "discrete_nocarry": "Discrete D3PM no-carry",
+    "unknown": "Unknown objective",
+}
+
+TS_DISCOVERED_LABELS = {
+    "continuous": "TinyStories - Continuous SUBS (36.9M)",
+    "discrete": "TinyStories - Discrete SUBS (36.9M)",
+    "discrete_nocarry": "TinyStories - Discrete D3PM, no carry-over (36.9M)",
+}
+
 MODEL_SPECS = {
     "ts_cont": {
         "id": "ts_cont",
@@ -452,14 +468,21 @@ class TokenizerAdapter:
         return txt
 
 
-def build_fixed_tensors(tok: TokenizerAdapter, model_name: str, length: int, start_text: str, end_text: str):
+def build_fixed_tensors(
+    tok: TokenizerAdapter,
+    model_name: str,
+    length: int,
+    start_text: str,
+    end_text: str,
+    spec: dict | None = None,
+):
     """Build (init_ids, fixed_mask, fixed_positions, initial_tokens) or None when unprompted."""
     start_clean = (start_text or "").strip()
     end_clean = (end_text or "").strip()
     if not start_clean and not end_clean:
         return None
 
-    spec = MODEL_SPECS[model_name]
+    spec = spec or MODEL_SPECS[model_name]
     bos_id = spec["bos_id"]
     mask_id = spec["mask_id"]
 
@@ -498,56 +521,450 @@ def sequence_entropy(token_ids) -> float:
     return float(-(probs * np.log(probs)).sum())
 
 
+def _arg(args, key, default=None):
+    """Read a field from an argparse Namespace, a dict, or an omegaconf node."""
+    if args is None:
+        return default
+    if isinstance(args, dict):
+        return args.get(key, default)
+    try:
+        return getattr(args, key, default)
+    except Exception:
+        return default
+
+
+def _objective_key(args) -> str:
+    """Map training args onto continuous / discrete / discrete no-carry."""
+    if args is None:
+        return "unknown"
+    no_carry = bool(_arg(args, "no_carry_over", False))
+    try:
+        t_discrete = int(_arg(args, "T", 0) or 0)
+    except (TypeError, ValueError):
+        t_discrete = 0
+    if no_carry:
+        return "discrete_nocarry"
+    if t_discrete > 0:
+        return "discrete"
+    return "continuous"
+
+
+def _format_step(step):
+    """45000 -> "45k" for compact UI labels."""
+    try:
+        value = int(step)
+    except (TypeError, ValueError):
+        return None
+    if value <= 0:
+        return None
+    if value % 1000 == 0:
+        return f"{value // 1000}k"
+    return str(value)
+
+
+def _checkpoint_header(path: Path) -> dict:
+    """Read step/args from a .pt or .ckpt checkpoint without touching the GPU."""
+    info = {"step": None, "args": None, "ok": False}
+    state = None
+    for kwargs in ({"mmap": True}, {}):
+        try:
+            state = torch.load(path, map_location="cpu", weights_only=False, **kwargs)
+            break
+        except Exception:
+            state = None
+    if state is None:
+        return info
+    try:
+        if isinstance(state, dict):
+            info["step"] = state.get("step")
+            info["args"] = state.get("args") or state.get("hyper_parameters")
+            info["ok"] = True
+    finally:
+        del state
+    return info
+
+
+def _safetensors_shapes(path: Path) -> dict:
+    """Tensor name -> shape for a .safetensors file, without loading the data."""
+    shapes = {}
+    try:
+        from safetensors import safe_open
+
+        with safe_open(str(path), framework="pt") as handle:
+            for key in handle.keys():
+                try:
+                    shapes[key] = list(handle.get_slice(key).get_shape())
+                except Exception:
+                    shapes[key] = list(handle.get_tensor(key).shape)
+    except Exception:
+        return {}
+    return shapes
+
+
+def _infer_arch(shapes: dict) -> dict:
+    """Infer DiT hyper-parameters and parameter count from tensor shapes."""
+    arch = {
+        "vocab": None,
+        "dim": None,
+        "n_blocks": None,
+        "n_heads": None,
+        "cond_dim": None,
+        "causal": False,
+        "params": None,
+    }
+    if not shapes:
+        return arch
+    blocks = set()
+    inv_freq = None
+    total = 0
+    for key, shape in shapes.items():
+        count = 1
+        for dim in shape:
+            count *= int(dim)
+        total += count
+        if key.endswith("vocab_embed.embedding.weight") and len(shape) == 2:
+            arch["vocab"], arch["dim"] = int(shape[0]), int(shape[1])
+        if ".blocks." in key:
+            head = key.split(".blocks.")[1].split(".")[0]
+            if head.isdigit():
+                blocks.add(int(head))
+        if key.endswith("sigma_map.mlp.0.weight") and len(shape) == 2:
+            arch["cond_dim"] = int(shape[0])
+            arch["causal"] = False
+        if key.endswith("rotary_emb.inv_freq"):
+            inv_freq = int(shape[0])
+    if blocks:
+        arch["n_blocks"] = max(blocks) + 1
+    if arch["dim"] and inv_freq and inv_freq > 0 and arch["dim"] % inv_freq == 0:
+        arch["n_heads"] = arch["dim"] // inv_freq
+    arch["params"] = total
+    return arch
+
+
+def _params_label(total) -> str:
+    if not total:
+        return "-"
+    if total >= 1_000_000:
+        return f"{total / 1_000_000:.1f}M"
+    if total >= 1_000:
+        return f"{total / 1_000:.1f}K"
+    return str(total)
+
+
+def _entry_defaults(name: str, entry: dict) -> dict:
+    """Normalize a model registry entry so /api/status always exposes the same keys."""
+    entry = dict(entry)
+    entry.setdefault("id", name)
+    entry.setdefault("label", name)
+    entry.setdefault("short_label", name)
+    entry.setdefault("params", "-")
+    entry.setdefault("vocab", None)
+    entry.setdefault("mask_id", None)
+    entry.setdefault("lengths", [256])
+    entry.setdefault("default_length", entry["lengths"][0])
+    entry.setdefault("default_steps", 256)
+    entry.setdefault("available", False)
+    entry.setdefault("unavailable_reason", None)
+    entry.setdefault("objective", None)
+    entry.setdefault("step", None)
+    entry.setdefault("tokenizer", "gpt2")
+    entry.setdefault("custom", False)
+    entry.setdefault("cached", None)
+    entry.setdefault("kind", "custom")
+    return entry
+
+
+def _parse_extra_checkpoints(extra) -> list[tuple[str, str]]:
+    """Normalize --checkpoint values ("name=path" or "path") into (name, path)."""
+    out: list[tuple[str, str]] = []
+    for item in extra or []:
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            out.append((str(item[0]), str(item[1])))
+            continue
+        text = str(item).strip()
+        if not text:
+            continue
+        if "=" in text:
+            name, path = text.split("=", 1)
+            name, path = name.strip(), path.strip()
+        else:
+            path = text
+            name = Path(path).stem
+        if not name:
+            name = Path(path).stem
+        out.append((name, path))
+    return out
+
+
 class ModelManager:
     """Keeps at most one model loaded on CUDA and caches tokenizers."""
 
-    def __init__(self, runs_dir: Path, gpu_mode: bool):
-        self.runs_dir = runs_dir
+    def __init__(self, runs_dir: Path, gpu_mode: bool, extra_checkpoints=None):
+        self.runs_dir = Path(runs_dir)
         self.cuda_available = torch.cuda.is_available()
         self.gpu_mode = bool(gpu_mode and self.cuda_available)
         self.gpu_name = torch.cuda.get_device_name(0) if self.cuda_available else None
+        self.device = "cuda" if self.cuda_available else "cpu"
         self.loaded_model_name: str | None = None
         self._loaded_model = None
         self._tokenizers: dict[str, TokenizerAdapter] = {}
         self._tok_lock = threading.Lock()
+        self._reg_lock = threading.Lock()
+        self._registry: dict | None = None
+        self._registry_sig = None
+        self.extra_checkpoints = _parse_extra_checkpoints(extra_checkpoints)
         self.run_lock = threading.Lock()
         self.cancel_event = threading.Event()
 
+    # ------------------------------------------------------------------
+    # Dynamic checkpoint registry
+    # ------------------------------------------------------------------
+    def registry(self) -> dict:
+        """Model id -> metadata; rebuilt only when the checkpoint set changes."""
+        sig = self._registry_signature()
+        with self._reg_lock:
+            if self._registry is None or self._registry_sig != sig:
+                self._registry = self._build_registry()
+                self._registry_sig = sig
+            return {name: dict(entry) for name, entry in self._registry.items()}
+
+    def refresh_registry(self) -> dict:
+        with self._reg_lock:
+            self._registry = None
+            self._registry_sig = None
+        return self.registry()
+
     def model_availability(self) -> dict:
-        ts_ckpt = self.runs_dir / "train" / "ts_cont" / "last.pt"
+        """Backwards-compatible alias for the dynamic registry."""
+        return self.registry()
+
+    def public_models(self) -> dict:
+        """Registry payload safe for public HTTP responses (strips local filesystem paths)."""
+        return {
+            name: {k: v for k, v in entry.items() if k != "path"}
+            for name, entry in self.registry().items()
+        }
+
+    def _registry_signature(self) -> tuple:
+        items = []
+        train_dir = self.runs_dir / "train"
+        if train_dir.exists():
+            for run_dir in sorted(train_dir.iterdir()):
+                ckpt = run_dir / "last.pt"
+                if run_dir.is_dir() and ckpt.exists():
+                    st = ckpt.stat()
+                    items.append((str(ckpt), st.st_mtime_ns, st.st_size))
+        for name, path in self.extra_checkpoints:
+            try:
+                st = Path(path).stat()
+                items.append((name, str(path), st.st_mtime_ns, st.st_size))
+            except OSError:
+                items.append((name, str(path), None, None))
+        tok_path = self.runs_dir / "data" / "tinystories_bpe8k.json"
+        try:
+            st = tok_path.stat()
+            items.append((str(tok_path), st.st_mtime_ns, st.st_size))
+        except OSError:
+            items.append((str(tok_path), None, None))
+        return tuple(items)
+
+    def _mdlm_cached(self) -> bool:
+        local = ROOT / "pretrained" / "mdlm-owt" / "model.safetensors"
+        if local.exists():
+            return True
+        try:
+            from huggingface_hub import hf_hub_download
+
+            hf_hub_download("kuleshov-group/mdlm-owt", "model.safetensors", local_files_only=True)
+            return True
+        except Exception:
+            return False
+
+    def _build_registry(self) -> dict:
+        reg: dict[str, dict] = {}
         ts_tok = self.runs_dir / "data" / "tinystories_bpe8k.json"
-        out = {}
         for name, spec in MODEL_SPECS.items():
-            entry = dict(spec)
+            entry = _entry_defaults(name, spec)
             if name == "ts_cont":
-                entry["available"] = ts_ckpt.exists() and ts_tok.exists()
+                entry["kind"] = "tinystories"
+                entry["tokenizer"] = "tinystories"
+                entry["vocab"] = train_mod.VOCAB
+                entry["short_label"] = "ts_cont"
+                entry["objective"] = TS_OBJECTIVE_LABELS["continuous"]
             else:
+                entry["kind"] = "mdlm-owt"
+                entry["tokenizer"] = "gpt2"
+                entry["vocab"] = model_mod.VOCAB
+                entry["short_label"] = "mdlm-owt"
+                entry["objective"] = "MDLM (OpenWebText)"
+                entry["cached"] = self._mdlm_cached()
                 entry["available"] = True
-            out[name] = entry
-        return out
+            reg[name] = entry
+
+        train_dir = self.runs_dir / "train"
+        if train_dir.exists():
+            for run_dir in sorted(train_dir.iterdir()):
+                if not run_dir.is_dir():
+                    continue
+                ckpt = run_dir / "last.pt"
+                if not ckpt.exists():
+                    continue
+                name = run_dir.name
+                header = _checkpoint_header(ckpt)
+                obj_key = _objective_key(header["args"])
+                if name in reg:
+                    entry = reg[name]
+                else:
+                    entry = _entry_defaults(
+                        name,
+                        {
+                            "id": name,
+                            "label": TS_DISCOVERED_LABELS.get(obj_key, f"TinyStories ({name})"),
+                            "short_label": name,
+                            "params": "36.9M",
+                            "vocab": train_mod.VOCAB,
+                            "mask_id": train_mod.MASK,
+                            "bos_id": 0,
+                            "eos_id": 0,
+                            "lengths": [256],
+                            "default_length": 256,
+                            "default_steps": 256,
+                        },
+                    )
+                entry["kind"] = "tinystories"
+                entry["tokenizer"] = "tinystories"
+                entry["path"] = str(ckpt)
+                entry["step"] = header["step"]
+                entry["objective"] = TS_OBJECTIVE_LABELS.get(obj_key, TS_OBJECTIVE_LABELS["unknown"])
+                entry["available"] = ts_tok.exists()
+                entry["unavailable_reason"] = (
+                    None if ts_tok.exists() else f"Missing TinyStories tokenizer ({ts_tok.name})"
+                )
+                reg[name] = entry
+
+        ts_entry = reg.get("ts_cont")
+        if ts_entry is not None and "path" not in ts_entry:
+            ckpt = self.runs_dir / "train" / "ts_cont" / "last.pt"
+            ts_entry["path"] = str(ckpt)
+            ts_entry["available"] = False
+            ts_entry["unavailable_reason"] = "Missing TinyStories checkpoint for 'ts_cont'"
+
+        for name, path in self.extra_checkpoints:
+            reg[name] = self._custom_entry(name, Path(path))
+        return reg
+
+    def _custom_entry(self, name: str, path: Path) -> dict:
+        entry = _entry_defaults(
+            name,
+            {
+                "id": name,
+                "label": f"{name} (custom checkpoint)",
+                "short_label": name,
+                "custom": True,
+                "kind": "custom",
+                "path": str(path),
+                "cached": True,
+            },
+        )
+        if not path.exists():
+            entry["available"] = False
+            entry["unavailable_reason"] = f"Checkpoint file not found for '{name}' ({path.name})"
+            return entry
+
+        header = {"step": None, "args": None, "ok": False}
+        if path.suffix.lower() == ".safetensors":
+            arch = _infer_arch(_safetensors_shapes(path))
+        else:
+            header = _checkpoint_header(path)
+            shapes = {}
+            state = None
+            try:
+                state = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+            except Exception:
+                try:
+                    state = torch.load(path, map_location="cpu", weights_only=False)
+                except Exception:
+                    state = None
+            if isinstance(state, dict):
+                sd = state.get("model") or state.get("state_dict") or state
+                if isinstance(sd, dict):
+                    shapes = {k: list(v.shape) for k, v in sd.items() if hasattr(v, "shape")}
+                del sd
+            del state
+            arch = _infer_arch(shapes)
+
+        vocab = arch.get("vocab")
+        args = header.get("args")
+        entry["arch"] = arch
+        entry["vocab"] = vocab
+        entry["params"] = _params_label(arch.get("params"))
+        entry["step"] = header.get("step")
+        entry["objective"] = str(_arg(args, "objective", None) or "custom checkpoint")
+        is_ts = vocab == train_mod.VOCAB
+        entry["tokenizer"] = "tinystories" if is_ts else "gpt2"
+        entry["bos_id"] = 0 if is_ts else 50256
+        entry["eos_id"] = entry["bos_id"]
+        mask_default = train_mod.MASK if is_ts else (vocab - 1 if vocab else model_mod.MASK_ID)
+        try:
+            entry["mask_id"] = int(_arg(args, "mask_id", None) or mask_default)
+        except (TypeError, ValueError):
+            entry["mask_id"] = mask_default
+        try:
+            max_len = int(_arg(args, "length", 0) or _arg(args, "max_len", 0) or 1024)
+        except (TypeError, ValueError):
+            max_len = 1024
+        lengths = [256] if is_ts else [L for L in (256, 512, 1024) if L <= max_len] or [256]
+        entry["lengths"] = lengths
+        entry["default_length"] = lengths[0]
+        entry["available"] = vocab is not None
+        if vocab is None:
+            entry["unavailable_reason"] = (
+                "Could not infer the model architecture from the checkpoint tensors."
+            )
+        return entry
+
+    def ensure_available(self, model_name: str) -> dict:
+        """Raise an actionable HTTP error before any SSE stream is opened."""
+        reg = self.registry()
+        entry = reg.get(model_name)
+        if entry is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown model: {model_name}. Known checkpoints: {', '.join(sorted(reg))}",
+            )
+        if not entry.get("available"):
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    f"Checkpoint '{model_name}' is not available: "
+                    f"{entry.get('unavailable_reason') or 'weights or tokenizer are missing'}."
+                ),
+            )
+        return entry
 
     def get_tokenizer(self, model_name: str) -> TokenizerAdapter:
         with self._tok_lock:
             if model_name in self._tokenizers:
                 return self._tokenizers[model_name]
-            if model_name == "ts_cont":
+            entry = self.registry().get(model_name)
+            if entry is None:
+                raise ValueError(f"Unknown model: {model_name}")
+            if entry.get("tokenizer") == "tinystories":
                 from tokenizers import Tokenizer
 
                 tok_path = self.runs_dir / "data" / "tinystories_bpe8k.json"
                 if not tok_path.exists():
-                    raise RuntimeError(f"Missing TinyStories tokenizer at {tok_path}")
+                    raise RuntimeError(f"Missing TinyStories tokenizer ({tok_path.name})")
                 raw = Tokenizer.from_file(str(tok_path))
-                adapter = TokenizerAdapter("ts_cont", raw, eos_id=0)
-            elif model_name == "mdlm-owt":
+                adapter = TokenizerAdapter("ts_cont", raw, eos_id=int(entry.get("eos_id", 0)))
+            else:
                 from transformers import AutoTokenizer
 
                 try:
                     raw = AutoTokenizer.from_pretrained("gpt2", local_files_only=True)
                 except OSError:
                     raw = AutoTokenizer.from_pretrained("gpt2")
-                adapter = TokenizerAdapter("mdlm-owt", raw, eos_id=50256)
-            else:
-                raise ValueError(f"Unknown model: {model_name}")
+                adapter = TokenizerAdapter("mdlm-owt", raw, eos_id=int(entry.get("eos_id", 50256)))
             self._tokenizers[model_name] = adapter
             return adapter
 
@@ -560,14 +977,20 @@ class ModelManager:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-    def load_model(self, model_name: str, device: str = "cuda"):
+    def load_model(self, model_name: str, device: str | None = None):
+        device = device or self.device
         if self.loaded_model_name == model_name and self._loaded_model is not None:
             return self._loaded_model
         self.unload_model()
-        if model_name == "ts_cont":
-            ckpt_path = self.runs_dir / "train" / "ts_cont" / "last.pt"
+        entry = self.registry().get(model_name)
+        if entry is None:
+            raise ValueError(f"Unknown model: {model_name}")
+        kind = entry.get("kind")
+
+        if kind == "tinystories":
+            ckpt_path = Path(entry.get("path") or (self.runs_dir / "train" / model_name / "last.pt"))
             if not ckpt_path.exists():
-                raise RuntimeError(f"Missing TinyStories checkpoint at {ckpt_path}")
+                raise RuntimeError(f"Missing TinyStories checkpoint for '{model_name}'")
             st = torch.load(ckpt_path, map_location="cpu", weights_only=False)
             m = train_mod.build_model()
             m.load_state_dict(st["model"])
@@ -577,14 +1000,19 @@ class ModelManager:
             del st
             gc.collect()
             m = m.to(device).eval()
-        elif model_name == "mdlm-owt":
+        elif kind == "mdlm-owt":
             try:
-                from huggingface_hub import hf_hub_download
                 from safetensors.torch import load_file
 
-                path = hf_hub_download(
-                    "kuleshov-group/mdlm-owt", "model.safetensors", local_files_only=True
-                )
+                local_path = ROOT / "pretrained" / "mdlm-owt" / "model.safetensors"
+                if local_path.exists():
+                    path = str(local_path)
+                else:
+                    from huggingface_hub import hf_hub_download
+
+                    path = hf_hub_download(
+                        "kuleshov-group/mdlm-owt", "model.safetensors", local_files_only=True
+                    )
                 sd = {k.removeprefix("backbone."): v for k, v in load_file(path).items()}
                 m = model_mod.DiT()
                 m.load_state_dict(sd, strict=True)
@@ -592,11 +1020,87 @@ class ModelManager:
             except Exception:
                 m = model_mod.load_mdlm_owt(device=device)
         else:
-            raise ValueError(f"Unknown model: {model_name}")
+            m = self._load_custom_checkpoint(entry, device)
 
         self._loaded_model = m
         self.loaded_model_name = model_name
         return m
+
+    def _load_custom_checkpoint(self, entry: dict, device: str):
+        """Load an arbitrary local .safetensors / .pt / .ckpt MDLM checkpoint."""
+        path = Path(entry["path"])
+        delegate = getattr(model_mod, "load_checkpoint", None)
+        if callable(delegate):
+            net = delegate(str(path), device=device)
+            if net is not None:
+                return net
+
+        arch = entry.get("arch") or {}
+        vocab = arch.get("vocab")
+        if not vocab:
+            raise RuntimeError(f"Could not infer the model architecture for '{entry.get('id', path.name)}'")
+
+        ema = None
+        if path.suffix.lower() == ".safetensors":
+            from safetensors.torch import load_file
+
+            sd = {k.removeprefix("backbone."): v for k, v in load_file(str(path)).items()}
+        else:
+            pickle_module = getattr(model_mod, "_lenient_pickle", None)
+            state = torch.load(
+                path,
+                map_location="cpu",
+                weights_only=False,
+                pickle_module=pickle_module,
+            )
+            raw = state
+            if isinstance(state, dict):
+                raw = state.get("model") or state.get("state_dict") or state
+                ema = state.get("ema")
+            sd = {k.removeprefix("backbone."): v for k, v in raw.items()}
+            del raw, state
+
+        net = model_mod.DiT(
+            vocab=int(vocab),
+            dim=int(arch.get("dim") or 768),
+            n_blocks=int(arch.get("n_blocks") or 12),
+            n_heads=int(arch.get("n_heads") or 12),
+            cond_dim=int(arch.get("cond_dim") or 128),
+            causal=bool(arch.get("causal", False)),
+        )
+        net.load_state_dict(sd, strict=True)
+
+        shadow = None
+        if isinstance(ema, dict):
+            shadow = ema.get("shadow_params")
+        elif isinstance(ema, (list, tuple)):
+            shadow = ema
+        if shadow:
+            params = [p for p in net.parameters() if p.requires_grad]
+            if len(shadow) == len(params):
+                with torch.no_grad():
+                    for p, s in zip(params, shadow):
+                        p.copy_(s)
+        del sd
+        gc.collect()
+        return net.to(device).eval()
+
+
+def _validate_repredict(pane: dict, name: str) -> dict:
+    """Validate the optional ReMDM-repredict knobs (only used when the sampler exists)."""
+    try:
+        every = int(pane.get("repredict_every", 16))
+        frac = float(pane.get("repredict_frac", 0.05))
+        temp = float(pane.get("repredict_temp", 1.0))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid repredict parameter in {name}: {exc}")
+    if every < 1:
+        raise HTTPException(status_code=400, detail=f"{name}.repredict_every must be >= 1.")
+    if not (0.0 < frac <= 1.0):
+        raise HTTPException(status_code=400, detail=f"{name}.repredict_frac must be in (0, 1].")
+    if not (temp > 0.0):
+        raise HTTPException(status_code=400, detail=f"{name}.repredict_temp must be > 0.")
+    return {"repredict_every": every, "repredict_frac": frac, "repredict_temp": temp}
 
 
 def _validate_pane(pane: dict, name: str, steps: int, length: int) -> tuple[dict, SamplerConfig]:
@@ -634,7 +1138,7 @@ def _validate_pane(pane: dict, name: str, steps: int, length: int) -> tuple[dict
         "t_off": t_off,
         "alpha_on": alpha_on,
     }
-    cfg = SamplerConfig(
+    cfg_kwargs = dict(
         sampler=sampler,
         steps=steps,
         nucleus_p=nucleus_p,
@@ -645,10 +1149,68 @@ def _validate_pane(pane: dict, name: str, steps: int, length: int) -> tuple[dict
         length=length,
         precision=precision,
     )
+    if sampler == "remdm-repredict":
+        repredict = _validate_repredict(pane, name)
+        fields = getattr(SamplerConfig, "__dataclass_fields__", {})
+        for key, value in repredict.items():
+            clean[key] = value
+            if key in fields:
+                cfg_kwargs[key] = value
+    cfg = SamplerConfig(**cfg_kwargs)
     return clean, cfg
 
 
-def _validate_stream_payload(payload: dict, mgr: ModelManager):
+class StreamPlan:
+    """Validated stream request with per-model tokenizers and pinned prompt tensors."""
+
+    def __init__(self, meta, left_cfg, right_cfg, tokenizers, fixed):
+        self.meta = meta
+        self.left_cfg = left_cfg
+        self.right_cfg = right_cfg
+        self.tokenizers = tokenizers
+        self.fixed = fixed
+
+    @property
+    def left_model(self) -> str:
+        return self.meta["left"]["model"]
+
+    @property
+    def right_model(self):
+        right = self.meta.get("right")
+        return right["model"] if right else None
+
+    @property
+    def same_model(self) -> bool:
+        right = self.right_model
+        return right is None or right == self.left_model
+
+    def tok(self, model_name: str) -> TokenizerAdapter:
+        return self.tokenizers[model_name]
+
+    def fixed_for(self, model_name: str):
+        return self.fixed.get(model_name)
+
+    def __iter__(self):
+        """Backwards-compatible 5-tuple: (meta, left_cfg, right_cfg, tok, fixed_info)."""
+        primary = self.left_model
+        yield self.meta
+        yield self.left_cfg
+        yield self.right_cfg
+        yield self.tokenizers[primary]
+        yield self.fixed.get(primary)
+
+
+def _resolve_pane_model(payload: dict, side: str, default_model: str) -> str:
+    """left.model / right.model override the top-level model (full backwards compat)."""
+    pane = payload.get(side)
+    if isinstance(pane, dict):
+        name = pane.get("model")
+        if name:
+            return str(name)
+    return default_model
+
+
+def _validate_stream_payload(payload: dict, mgr: ModelManager) -> StreamPlan:
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
 
@@ -656,23 +1218,29 @@ def _validate_stream_payload(payload: dict, mgr: ModelManager):
     if mode not in ("single", "compare"):
         raise HTTPException(status_code=400, detail="mode must be 'single' or 'compare'.")
 
-    model_name = payload.get("model", "ts_cont")
-    if model_name not in MODEL_SPECS:
-        raise HTTPException(status_code=400, detail=f"Unknown model: {model_name}")
-    spec = MODEL_SPECS[model_name]
+    top_model = str(payload.get("model", "ts_cont"))
+    left_model = _resolve_pane_model(payload, "left", top_model)
+    right_model = _resolve_pane_model(payload, "right", top_model) if mode == "compare" else None
+
+    # Availability is validated before any SSE stream is opened.
+    left_entry = mgr.ensure_available(left_model)
+    right_entry = mgr.ensure_available(right_model) if right_model else None
 
     try:
-        length = int(payload.get("length", spec["default_length"]))
-        steps = int(payload.get("steps", spec["default_steps"]))
+        length = int(payload.get("length", left_entry["default_length"]))
+        steps = int(payload.get("steps", left_entry["default_steps"]))
         seed = int(payload.get("seed", 42))
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=f"Invalid integer parameter: {exc}")
 
-    if length not in spec["lengths"]:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Length {length} is not valid for {model_name} (allowed: {spec['lengths']}).",
-        )
+    for entry, name in ((left_entry, left_model), (right_entry, right_model)):
+        if entry is None:
+            continue
+        if length not in entry["lengths"]:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Length {length} is not valid for {name} (allowed: {entry['lengths']}).",
+            )
     if not (32 <= steps <= 1024):
         raise HTTPException(status_code=400, detail="steps must be between 32 and 1024.")
 
@@ -689,17 +1257,28 @@ def _validate_stream_payload(payload: dict, mgr: ModelManager):
     start_text = str(payload.get("start_text", "") or "")
     end_text = str(payload.get("end_text", "") or "")
 
-    try:
-        tok = mgr.get_tokenizer(model_name)
-        fixed_info = build_fixed_tensors(tok, model_name, length, start_text, end_text)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
+    tokenizers = {}
+    fixed = {}
+    for name, entry in ((left_model, left_entry), (right_model, right_entry)):
+        if name is None or name in tokenizers:
+            continue
+        try:
+            tok = mgr.get_tokenizer(name)
+            fixed_info = build_fixed_tensors(tok, name, length, start_text, end_text, spec=entry)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except (RuntimeError, ImportError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+        tokenizers[name] = tok
+        fixed[name] = fixed_info
+
+    left_meta["model"] = left_model
+    if right_meta is not None:
+        right_meta["model"] = right_model
 
     meta = {
         "mode": mode,
-        "model": model_name,
+        "model": left_model,
         "length": length,
         "steps": steps,
         "seed": seed,
@@ -710,7 +1289,7 @@ def _validate_stream_payload(payload: dict, mgr: ModelManager):
     if right_meta is not None:
         meta["right"] = right_meta
 
-    return meta, left_cfg, right_cfg, tok, fixed_info
+    return StreamPlan(meta, left_cfg, right_cfg, tokenizers, fixed)
 
 
 def _sse(event: str, data: dict) -> str:
@@ -745,17 +1324,56 @@ def _list_replays(ui_dir: Path) -> list[dict]:
     return ordered
 
 
+def _load_tuning_payload(runs_dir: Path, ui_dir: Path) -> dict | None:
+    """Return sanitizer-friendly tuning sweep results when any are available."""
+    candidates = []
+    tuning_dir = Path(runs_dir) / "tuning"
+    if tuning_dir.exists():
+        candidates.extend(sorted(tuning_dir.glob("*/tuning_results.json")))
+    candidates.append(Path(ui_dir) / "tuning_snapshot.json")
+    for path in candidates:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        data = dict(data)
+        data.pop("eval_tokenizer", None)
+        meta = data.get("checkpoint_meta")
+        if isinstance(meta, dict):
+            redacted_keys = {"resolved_path", "path", "cwd", "checkpoint_path"}
+            meta = {k: v for k, v in meta.items() if k not in redacted_keys}
+            src = meta.get("source")
+            if isinstance(src, str) and (Path(src).is_absolute() or "\\" in src or ":" in src):
+                meta["source"] = Path(src).parent.name or Path(src).name
+            data["checkpoint_meta"] = meta
+        data["source"] = (
+            f"runs/tuning/{path.parent.name}/tuning_results.json"
+            if path.name == "tuning_results.json"
+            else "demo_ui/tuning_snapshot.json"
+        )
+        return data
+    return None
+
+
 def create_app(
     gpu_mode: bool | None = None,
     runs_dir: Path = DEFAULT_RUNS_DIR,
     ui_dir: Path = DEFAULT_UI_DIR,
+    extra_checkpoints=None,
 ) -> FastAPI:
     runs_dir = Path(runs_dir)
     ui_dir = Path(ui_dir)
     effective_gpu = torch.cuda.is_available() if gpu_mode is None else bool(gpu_mode)
-    mgr = ModelManager(runs_dir=runs_dir, gpu_mode=effective_gpu)
+    mgr = ModelManager(
+        runs_dir=runs_dir,
+        gpu_mode=effective_gpu,
+        extra_checkpoints=extra_checkpoints,
+    )
 
     app = FastAPI(title="ReMDM Lab", docs_url=None, redoc_url=None)
+    app.state.mgr = mgr
     if ui_dir.exists():
         app.mount("/static", StaticFiles(directory=str(ui_dir)), name="static")
 
@@ -766,6 +1384,13 @@ def create_app(
             raise HTTPException(status_code=404, detail="demo_ui/index.html not found.")
         return FileResponse(idx)
 
+    @app.get("/favicon.ico")
+    def favicon():
+        ico = ui_dir / "favicon.ico"
+        if not ico.exists():
+            raise HTTPException(status_code=404, detail="favicon.ico not found.")
+        return FileResponse(ico, media_type="image/x-icon")
+
     @app.get("/api/status")
     def api_status():
         return {
@@ -774,19 +1399,27 @@ def create_app(
             "gpu_name": mgr.gpu_name,
             "loaded_model": mgr.loaded_model_name,
             "busy": mgr.run_lock.locked(),
-            "models": mgr.model_availability(),
+            "models": mgr.public_models(),
             "replays": _list_replays(ui_dir),
+            "samplers": list(SAMPLERS),
+            "precisions": list(VALID_PRECISIONS),
+            "device": mgr.device,
         }
 
     @app.get("/api/results")
     def api_results():
+        tuning = _load_tuning_payload(runs_dir, ui_dir)
         live = build_results_payload(runs_dir)
         if live is not None:
+            if tuning is not None:
+                live["tuning"] = tuning
             return JSONResponse(live)
         snap_path = ui_dir / "results_snapshot.json"
         if snap_path.exists():
             data = json.loads(snap_path.read_text(encoding="utf-8"))
             data["source"] = "snapshot"
+            if tuning is not None:
+                data["tuning"] = tuning
             return JSONResponse(data)
         raise HTTPException(
             status_code=404,
@@ -807,6 +1440,60 @@ def create_app(
         mgr.cancel_event.set()
         return {"ok": True}
 
+    @app.post("/api/tokenize_budget")
+    async def api_tokenize_budget(request: Request):
+        """Live prompt token budget: how many positions the pinned prompt consumes."""
+        try:
+            payload = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid JSON request body.")
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
+
+        model_name = str(payload.get("model", "ts_cont"))
+        entry = mgr.registry().get(model_name)
+        if entry is None:
+            raise HTTPException(status_code=400, detail=f"Unknown model: {model_name}")
+        try:
+            length = int(payload.get("length", entry["default_length"]))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="length must be an integer.")
+        if length < 8:
+            raise HTTPException(status_code=400, detail="length must be >= 8.")
+
+        try:
+            tok = mgr.get_tokenizer(model_name)
+        except (RuntimeError, ValueError, ImportError) as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+
+        start_clean = str(payload.get("start_text", "") or "").strip()
+        end_clean = str(payload.get("end_text", "") or "").strip()
+        start_ids = ([int(entry["bos_id"])] + tok.encode(start_clean)) if start_clean else []
+        end_ids = tok.encode(" " + end_clean) if end_clean else []
+        used = len(start_ids) + len(end_ids)
+        max_allowed = max(0, length - 8)
+        ok = used <= max_allowed
+        message = (
+            f"{used} of {max_allowed} prompt tokens used (length {length} keeps 8 positions free)."
+            if ok
+            else (
+                f"Prompt is too long: {used} tokens exceeds the {max_allowed} allowed "
+                f"for length {length}."
+            )
+        )
+        return {
+            "model": model_name,
+            "length": length,
+            "start_tokens": len(start_ids),
+            "end_tokens": len(end_ids),
+            "bos_pinned": bool(start_clean),
+            "used": used,
+            "limit": max_allowed,
+            "max_allowed": max_allowed,
+            "ok": ok,
+            "message": message,
+        }
+
     @app.post("/api/stream")
     async def api_stream(request: Request):
         try:
@@ -814,7 +1501,8 @@ def create_app(
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid JSON request body.")
 
-        meta, left_cfg, right_cfg, tok, fixed_info = _validate_stream_payload(payload, mgr)
+        plan = _validate_stream_payload(payload, mgr)
+        meta = plan.meta
 
         if not mgr.gpu_mode:
             raise HTTPException(
@@ -830,100 +1518,187 @@ def create_app(
         def event_stream():
             t0 = time.perf_counter()
             try:
-                model_name = meta["model"]
-                mask_id = MODEL_SPECS[model_name]["mask_id"]
-                net = mgr.load_model(model_name, device="cuda")
+                device = mgr.device
+                registry = mgr.registry()
+                left_model = plan.left_model
+                right_model = plan.right_model
+                same_model = plan.same_model
+                tok_left = plan.tok(left_model)
+                tok_right = plan.tok(right_model) if right_model else tok_left
+                fixed_left = plan.fixed_for(left_model)
+                fixed_right = plan.fixed_for(right_model) if right_model else None
 
-                fixed_arg = (fixed_info[0], fixed_info[1]) if fixed_info is not None else None
-                fixed_positions = fixed_info[2] if fixed_info is not None else []
-                initial_tokens = fixed_info[3] if fixed_info is not None else []
+                init_payload = {
+                    "meta": meta,
+                    "fixed_positions": fixed_left[2] if fixed_left is not None else [],
+                    "initial_tokens": fixed_left[3] if fixed_left is not None else [],
+                }
+                if right_model and not same_model:
+                    init_payload["right_fixed_positions"] = (
+                        fixed_right[2] if fixed_right is not None else []
+                    )
+                    init_payload["right_initial_tokens"] = (
+                        fixed_right[3] if fixed_right is not None else []
+                    )
+                yield _sse("init", init_payload)
 
-                yield _sse(
-                    "init",
-                    {
-                        "meta": meta,
-                        "fixed_positions": fixed_positions,
-                        "initial_tokens": initial_tokens,
-                    },
-                )
+                def fixed_arg_for(info):
+                    return (info[0], info[1]) if info is not None else None
 
-                gen_left = torch.Generator("cuda").manual_seed(meta["seed"])
-                it_left = iter_sample(net, left_cfg, gen_left, device="cuda", mask_id=mask_id, fixed=fixed_arg)
+                def pane_payload(ev, last, tok):
+                    if ev is not None:
+                        return {
+                            "changes": [[p, tok.piece(tid)] for p, tid in ev["unmasked"]],
+                            "confs": ev.get("unmasked_conf", []),
+                            "remasked": ev["remasked"],
+                            "remask_count": len(ev["remasked"]),
+                            "nfe": ev["nfe"],
+                            "masked": ev["masked"],
+                        }
+                    if last is not None:
+                        return {
+                            "changes": [],
+                            "confs": [],
+                            "remasked": [],
+                            "remask_count": 0,
+                            "nfe": last["nfe"],
+                            "masked": last["masked"],
+                        }
+                    return None
 
-                if meta["mode"] == "compare":
-                    gen_right = torch.Generator("cuda").manual_seed(meta["seed"])
-                    it_right = iter_sample(net, right_cfg, gen_right, device="cuda", mask_id=mask_id, fixed=fixed_arg)
-                    pair_iter = itertools.zip_longest(it_left, it_right)
-                else:
-                    pair_iter = ((ev, None) for ev in it_left)
+                track = {"left": None, "right": None, "remasks_left": 0, "remasks_right": 0}
 
-                last_left = None
-                last_right = None
-                remasks_left = 0
-                remasks_right = 0
-                cancelled = False
-
-                for ev_l, ev_r in pair_iter:
-                    if mgr.cancel_event.is_set():
-                        cancelled = True
-                        break
-
+                def build_step(ev_l, ev_r):
                     if ev_l is not None:
-                        last_left = ev_l
-                        remasks_left += len(ev_l["remasked"])
+                        track["left"] = ev_l
+                        track["remasks_left"] += len(ev_l["remasked"])
                     if ev_r is not None:
-                        last_right = ev_r
-                        remasks_right += len(ev_r["remasked"])
-
+                        track["right"] = ev_r
+                        track["remasks_right"] += len(ev_r["remasked"])
                     step_num = ev_l["step"] if ev_l is not None else ev_r["step"]
                     t_val = ev_l["t"] if ev_l is not None else ev_r["t"]
-
                     panes = {}
-                    if ev_l is not None:
-                        panes["left"] = {
-                            "changes": [[p, tok.piece(tid)] for p, tid in ev_l["unmasked"]],
-                            "remasked": ev_l["remasked"],
-                            "nfe": ev_l["nfe"],
-                            "masked": ev_l["masked"],
-                        }
-                    elif last_left is not None:
-                        panes["left"] = {
-                            "changes": [],
-                            "remasked": [],
-                            "nfe": last_left["nfe"],
-                            "masked": last_left["masked"],
-                        }
-
+                    p_left = pane_payload(ev_l, track["left"], tok_left)
+                    if p_left is not None:
+                        panes["left"] = p_left
                     if meta["mode"] == "compare":
-                        if ev_r is not None:
-                            panes["right"] = {
-                                "changes": [[p, tok.piece(tid)] for p, tid in ev_r["unmasked"]],
-                                "remasked": ev_r["remasked"],
-                                "nfe": ev_r["nfe"],
-                                "masked": ev_r["masked"],
-                            }
-                        elif last_right is not None:
-                            panes["right"] = {
-                                "changes": [],
-                                "remasked": [],
-                                "nfe": last_right["nfe"],
-                                "masked": last_right["masked"],
-                            }
+                        p_right = pane_payload(ev_r, track["right"], tok_right)
+                        if p_right is not None:
+                            panes["right"] = p_right
+                    return _sse(
+                        "step",
+                        {"step": step_num, "t": round(float(t_val), 5), "panes": panes},
+                    )
 
-                    yield _sse("step", {"step": step_num, "t": round(float(t_val), 5), "panes": panes})
+                gen_left = torch.Generator(device).manual_seed(meta["seed"])
+                cancelled = False
+                total_steps = meta["steps"]
+
+                if same_model:
+                    mask_id = registry[left_model]["mask_id"]
+                    net = mgr.load_model(left_model, device=device)
+                    it_left = iter_sample(
+                        net,
+                        plan.left_cfg,
+                        gen_left,
+                        device=device,
+                        mask_id=mask_id,
+                        fixed=fixed_arg_for(fixed_left),
+                    )
+                    if meta["mode"] == "compare":
+                        gen_right = torch.Generator(device).manual_seed(meta["seed"])
+                        it_right = iter_sample(
+                            net,
+                            plan.right_cfg,
+                            gen_right,
+                            device=device,
+                            mask_id=mask_id,
+                            fixed=fixed_arg_for(fixed_right),
+                        )
+                        pair_iter = itertools.zip_longest(it_left, it_right)
+                    else:
+                        pair_iter = ((ev, None) for ev in it_left)
+                    for ev_l, ev_r in pair_iter:
+                        if mgr.cancel_event.is_set():
+                            cancelled = True
+                            break
+                        yield build_step(ev_l, ev_r)
+                else:
+                    # Two checkpoints: keep peak VRAM at one model by running left
+                    # to completion, unloading it, then streaming the right pane.
+                    left_events = []
+                    net = mgr.load_model(left_model, device=device)
+                    it_left = iter_sample(
+                        net,
+                        plan.left_cfg,
+                        gen_left,
+                        device=device,
+                        mask_id=registry[left_model]["mask_id"],
+                        fixed=fixed_arg_for(fixed_left),
+                    )
+                    for ev in it_left:
+                        if mgr.cancel_event.is_set():
+                            cancelled = True
+                            break
+                        buffered = dict(ev)
+                        if "x" in buffered and hasattr(buffered["x"], "detach"):
+                            buffered["x"] = buffered["x"].detach().cpu()
+                        left_events.append(buffered)
+                        if ev["step"] % 16 == 0 or ev["step"] >= total_steps:
+                            yield _sse(
+                                "progress",
+                                {
+                                    "phase": "left",
+                                    "model": left_model,
+                                    "step": ev["step"],
+                                    "steps": total_steps,
+                                },
+                            )
+                    mgr.unload_model()
+                    if cancelled or mgr.cancel_event.is_set():
+                        cancelled = True
+                        for ev in left_events:
+                            yield build_step(ev, None)
+                    else:
+                        gen_right = torch.Generator(device).manual_seed(meta["seed"])
+                        net = mgr.load_model(right_model, device=device)
+                        it_right = iter_sample(
+                            net,
+                            plan.right_cfg,
+                            gen_right,
+                            device=device,
+                            mask_id=registry[right_model]["mask_id"],
+                            fixed=fixed_arg_for(fixed_right),
+                        )
+                        for ev_l, ev_r in itertools.zip_longest(left_events, it_right):
+                            if mgr.cancel_event.is_set():
+                                cancelled = True
+                                break
+                            yield build_step(ev_l, ev_r)
+                        yield _sse(
+                            "progress",
+                            {
+                                "phase": "done",
+                                "model": right_model,
+                                "step": total_steps,
+                                "steps": total_steps,
+                            },
+                        )
 
                 final_info = {}
+                last_left = track["left"]
+                last_right = track["right"]
                 if last_left is not None:
                     final_info["left"] = {
                         "nfe": last_left["nfe"],
                         "entropy": round(sequence_entropy(last_left["x"].cpu().numpy()), 4),
-                        "remasks": remasks_left,
+                        "remasks": track["remasks_left"],
                     }
                 if meta["mode"] == "compare" and last_right is not None:
                     final_info["right"] = {
                         "nfe": last_right["nfe"],
                         "entropy": round(sequence_entropy(last_right["x"].cpu().numpy()), 4),
-                        "remasks": remasks_right,
+                        "remasks": track["remasks_right"],
                     }
 
                 yield _sse(
@@ -938,6 +1713,8 @@ def create_app(
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
                 yield _sse("error", {"message": str(exc)})
+            except Exception as exc:
+                yield _sse("error", {"message": f"{type(exc).__name__}: {exc}"})
             finally:
                 mgr.run_lock.release()
 
@@ -962,19 +1739,21 @@ def export_results_snapshot(runs_dir: Path = DEFAULT_RUNS_DIR, ui_dir: Path = DE
 
 
 def _record_single_replay(mgr: ModelManager, spec: dict, out_dir: Path) -> Path:
-    meta, left_cfg, right_cfg, tok, fixed_info = _validate_stream_payload(spec["request"], mgr)
-    model_name = meta["model"]
-    mask_id = MODEL_SPECS[model_name]["mask_id"]
-    net = mgr.load_model(model_name, device="cuda")
+    plan = _validate_stream_payload(spec["request"], mgr)
+    meta, left_cfg, right_cfg, tok, fixed_info = plan
+    model_name = plan.left_model
+    device = mgr.device
+    mask_id = mgr.registry()[model_name]["mask_id"]
+    net = mgr.load_model(model_name, device=device)
 
     fixed_arg = (fixed_info[0], fixed_info[1]) if fixed_info is not None else None
     fixed_positions = fixed_info[2] if fixed_info is not None else []
     initial_tokens = fixed_info[3] if fixed_info is not None else []
 
-    gen_left = torch.Generator("cuda").manual_seed(meta["seed"])
-    it_left = iter_sample(net, left_cfg, gen_left, device="cuda", mask_id=mask_id, fixed=fixed_arg)
-    gen_right = torch.Generator("cuda").manual_seed(meta["seed"])
-    it_right = iter_sample(net, right_cfg, gen_right, device="cuda", mask_id=mask_id, fixed=fixed_arg)
+    gen_left = torch.Generator(device).manual_seed(meta["seed"])
+    it_left = iter_sample(net, left_cfg, gen_left, device=device, mask_id=mask_id, fixed=fixed_arg)
+    gen_right = torch.Generator(device).manual_seed(meta["seed"])
+    it_right = iter_sample(net, right_cfg, gen_right, device=device, mask_id=mask_id, fixed=fixed_arg)
 
     frames = []
     last_left = None
@@ -993,8 +1772,10 @@ def _record_single_replay(mgr: ModelManager, spec: dict, out_dir: Path) -> Path:
         step_num = ev_l["step"] if ev_l is not None else ev_r["step"]
         t_val = ev_l["t"] if ev_l is not None else ev_r["t"]
         l_changes = [[p, tok.piece(tid)] for p, tid in ev_l["unmasked"]] if ev_l is not None else []
+        l_confs = ev_l.get("unmasked_conf", []) if ev_l is not None else []
         l_rem = ev_l["remasked"] if ev_l is not None else []
         r_changes = [[p, tok.piece(tid)] for p, tid in ev_r["unmasked"]] if ev_r is not None else []
+        r_confs = ev_r.get("unmasked_conf", []) if ev_r is not None else []
         r_rem = ev_r["remasked"] if ev_r is not None else []
 
         frames.append(
@@ -1004,13 +1785,17 @@ def _record_single_replay(mgr: ModelManager, spec: dict, out_dir: Path) -> Path:
                 "panes": {
                     "left": {
                         "changes": l_changes,
+                        "confs": l_confs,
                         "remasked": l_rem,
+                        "remask_count": len(l_rem),
                         "nfe": last_left["nfe"],
                         "masked": last_left["masked"],
                     },
                     "right": {
                         "changes": r_changes,
+                        "confs": r_confs,
                         "remasked": r_rem,
+                        "remask_count": len(r_rem),
                         "nfe": last_right["nfe"],
                         "masked": last_right["masked"],
                     },
@@ -1118,6 +1903,13 @@ def main():
     ap.add_argument("--no-gpu", action="store_true", help="Disable live GPU sampling (replay + results mode)")
     ap.add_argument("--export-data", action="store_true", help="Export runs/ results to demo_ui/results_snapshot.json")
     ap.add_argument("--record-replays", action="store_true", help="Record the 3 preset GPU replays to demo_ui/replays/")
+    ap.add_argument(
+        "--checkpoint",
+        action="append",
+        default=[],
+        metavar="[NAME=]PATH",
+        help="Register an extra local MDLM checkpoint (.safetensors/.pt/.ckpt); repeatable",
+    )
     args = ap.parse_args()
 
     if args.export_data:
@@ -1132,7 +1924,7 @@ def main():
 
     import uvicorn
 
-    app = create_app(gpu_mode=not args.no_gpu)
+    app = create_app(gpu_mode=not args.no_gpu, extra_checkpoints=args.checkpoint)
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 
