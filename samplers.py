@@ -262,6 +262,7 @@ def iter_sample(model, cfg, generator, device="cuda", mask_id=MASK_ID, fixed=Non
             remask = remask & ~fixed_mask
 
         unmasked_pairs = []
+        unmasked_conf = []
         if unmask.any():
             ensure_hidden()
             bi, li = unmask.nonzero(as_tuple=True)
@@ -270,6 +271,8 @@ def iter_sample(model, cfg, generator, device="cuda", mask_id=MASK_ID, fixed=Non
             x[bi, li] = tok
             conf[bi, li] = -ptok.float()
             unmasked_pairs = list(zip(li.tolist(), tok.tolist()))
+            # Confidence of each chosen token (parallel to unmasked_pairs).
+            unmasked_conf = [round(float(v), 4) for v in ptok.tolist()]
 
         remasked_pos = []
         if remask.any():
@@ -284,6 +287,7 @@ def iter_sample(model, cfg, generator, device="cuda", mask_id=MASK_ID, fixed=Non
             "step": step_idx,
             "t": float(t - dt),
             "unmasked": unmasked_pairs,
+            "unmasked_conf": unmasked_conf,
             "remasked": remasked_pos,
             "nfe": nfe,
             "masked": int((x == mask_id).sum().item()),
@@ -300,10 +304,17 @@ def iter_sample(model, cfg, generator, device="cuda", mask_id=MASK_ID, fixed=Non
         logits[:, mask_id] = -float("inf")
         tok = logits.argmax(-1)
         x[bi, li] = tok
+        # Greedy fill: report the softmax probability of each argmax token.
+        final_conf = (
+            torch.softmax(logits.to(torch.float32), dim=-1)
+            .gather(-1, tok[:, None])
+            .squeeze(-1)
+        )
         yield {
             "step": T + 1,
             "t": 0.0,
             "unmasked": list(zip(li.tolist(), tok.tolist())),
+            "unmasked_conf": [round(float(v), 4) for v in final_conf.tolist()],
             "remasked": [],
             "nfe": nfe,
             "masked": int((x == mask_id).sum().item()),
