@@ -12,3 +12,6 @@ scipy
 gdown
 pytest
 omegaconf
+fastapi
+uvicorn
+httpx
