@@ -6,6 +6,8 @@ the weights load with strict=True. flash-attn is replaced by PyTorch SDPA,
 which runs on Windows and on Turing GPUs (T4).
 """
 import math
+import re
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -197,12 +199,21 @@ class DiT(nn.Module):
         return self.logits(self.hidden(ids))
 
 
-def load_mdlm_owt(device="cuda"):
-    """The pretrained 169M MDLM (kuleshov-group/mdlm-owt)."""
+def _hf_download(repo_id, filename, cache_dir=None):
+    """Download from Hugging Face, trying the local cache first."""
     from huggingface_hub import hf_hub_download
+    kw = {"cache_dir": cache_dir} if cache_dir is not None else {}
+    try:
+        return hf_hub_download(repo_id, filename, local_files_only=True, **kw)
+    except Exception:
+        return hf_hub_download(repo_id, filename, **kw)
+
+
+def load_mdlm_owt(device="cuda", cache_dir=None):
+    """The pretrained 169M MDLM (kuleshov-group/mdlm-owt)."""
     from safetensors.torch import load_file
-    path = hf_hub_download("kuleshov-group/mdlm-owt", "model.safetensors")
-    sd = {k.removeprefix("backbone."): v for k, v in load_file(path).items()}
+    path = _hf_download("kuleshov-group/mdlm-owt", "model.safetensors", cache_dir)
+    sd = _strip_state_dict_prefix(load_file(path))
     model = DiT()
     model.load_state_dict(sd, strict=True)
     return model.to(device).eval()
@@ -234,22 +245,505 @@ class _lenient_pickle:
     __name__ = "pickle"
 
 
-def load_lightning_ckpt(path, causal, device="cuda"):
+def _lenient_torch_load(path, map_location="cpu"):
+    return torch.load(path, map_location=map_location, weights_only=False,
+                      pickle_module=_lenient_pickle)
+
+
+_PREFIXES = ("backbone.", "model.", "module.")
+
+
+def _strip_state_dict_prefix(sd):
+    """Remove leading backbone./model./module. prefixes from state-dict keys."""
+    out = {}
+    for k, v in sd.items():
+        while True:
+            for prefix in _PREFIXES:
+                if k.startswith(prefix):
+                    k = k[len(prefix):]
+                    break
+            else:
+                break
+        out[k] = v
+    return out
+
+
+def _shape_of(v):
+    if torch.is_tensor(v) or hasattr(v, "shape"):
+        return tuple(int(x) for x in v.shape)
+    return tuple(int(x) for x in v)
+
+
+def _shape_map(sd):
+    return {k: _shape_of(v) for k, v in sd.items()}
+
+
+def _numel_of(v):
+    if torch.is_tensor(v):
+        return int(v.numel())
+    if hasattr(v, "shape"):
+        return int(math.prod(int(x) for x in v.shape))
+    return int(math.prod(int(x) for x in v))
+
+
+def _sum_params(sd):
+    return int(sum(_numel_of(v) for v in sd.values()))
+
+
+def infer_dit_config(state_dict, args=None):
+    """Infer DiT constructor arguments from a state dict (or shape mapping)."""
+    sd = _strip_state_dict_prefix(state_dict)
+    args = dict(args or {})
+
+    if "vocab_embed.embedding" not in sd:
+        raise ValueError("state dict has no vocab_embed.embedding tensor")
+    emb_shape = _shape_of(sd["vocab_embed.embedding"])
+    if len(emb_shape) != 2:
+        raise ValueError(f"unexpected vocab_embed.embedding shape: {emb_shape}")
+    vocab_size, dim = int(emb_shape[0]), int(emb_shape[1])
+
+    block_ids = [int(m.group(1)) for k in sd
+                 for m in [re.match(r"^blocks\.(\d+)\.", k)] if m]
+    n_blocks = (max(block_ids) + 1) if block_ids else 0
+
+    if "sigma_map.mlp.0.bias" in sd:
+        cond_dim = int(_shape_of(sd["sigma_map.mlp.0.bias"])[0])
+    else:
+        cond_dim = 128
+
+    if args.get("n_heads") is not None:
+        n_heads = int(args["n_heads"])
+    elif "rotary_emb.inv_freq" in sd:
+        inv_len = int(_shape_of(sd["rotary_emb.inv_freq"])[0])
+        head_dim = 2 * inv_len
+        if head_dim <= 0 or dim % head_dim != 0:
+            raise ValueError(
+                f"cannot infer n_heads: dim={dim} not divisible by 2*len(inv_freq)={head_dim}")
+        n_heads = dim // head_dim
+    elif dim == 768:
+        n_heads = 12
+    elif dim == 512:
+        n_heads = 8
+    else:
+        n_heads = max(1, dim // 64)
+
+    if args.get("mask_id") is not None:
+        mask_id = int(args["mask_id"])
+    elif vocab_size == 8192:
+        mask_id = 1
+    elif vocab_size == 50258:
+        mask_id = 50257
+    else:
+        mask_id = vocab_size - 1
+
+    raw_len = args.get("seq_len") or args.get("length")
+    if raw_len:
+        max_len = int(raw_len)
+    elif vocab_size == 8192:
+        max_len = 256
+    else:
+        max_len = 1024
+
+    causal = bool(args["causal"]) if "causal" in args else False
+
+    if vocab_size == 8192:
+        tokenizer_hint = "tinystories_bpe8k"
+    elif vocab_size in (50257, 50258):
+        tokenizer_hint = "gpt2"
+    else:
+        tokenizer_hint = "unknown"
+
+    return {
+        "vocab_size": vocab_size,
+        "dim": dim,
+        "n_blocks": n_blocks,
+        "n_heads": n_heads,
+        "cond_dim": cond_dim,
+        "mask_id": mask_id,
+        "max_len": max_len,
+        "causal": causal,
+        "tokenizer_hint": tokenizer_hint,
+    }
+
+
+_CKPT_SUFFIXES = (".safetensors", ".ckpt", ".pt", ".pth")
+_HF_ALIASES = {
+    "mdlm-owt": ("kuleshov-group/mdlm-owt", "model.safetensors"),
+    "kuleshov-group/mdlm-owt": ("kuleshov-group/mdlm-owt", "model.safetensors"),
+}
+
+
+def _is_windows_drive_path(s):
+    return len(s) >= 2 and s[1] == ":" and s[0].isalpha()
+
+
+def _resolve_checkpoint(source, cache_dir=None):
+    s = str(source)
+    if s in _HF_ALIASES:
+        repo, fname = _HF_ALIASES[s]
+        return Path(_hf_download(repo, fname, cache_dir))
+    p = Path(s)
+    if p.is_dir():
+        for name in ("model.safetensors", "last.pt", "mdlm.ckpt", "ar.ckpt", "checkpoint.ckpt"):
+            cand = p / name
+            if cand.is_file():
+                return cand
+        raise FileNotFoundError(
+            f"No model.safetensors, last.pt, mdlm.ckpt, ar.ckpt, or checkpoint.ckpt in {s}")
+    if p.is_file():
+        return p
+    suffix = p.suffix.lower()
+    if suffix in _CKPT_SUFFIXES and (":" not in s or _is_windows_drive_path(s)):
+        raise FileNotFoundError(f"Checkpoint not found: {s}")
+    if _is_windows_drive_path(s) or s.startswith((".", "/", "\\")):
+        raise FileNotFoundError(f"Checkpoint not found: {s}")
+    if ":" in s:
+        repo, fname = s.split(":", 1)
+    else:
+        repo, fname = s, "model.safetensors"
+    if "/" not in repo:
+        raise FileNotFoundError(f"Checkpoint not found: {s}")
+    return Path(_hf_download(repo, fname, cache_dir))
+
+
+def _checkpoint_format(path):
+    suffix = Path(path).suffix.lower()
+    if suffix == ".safetensors":
+        return "safetensors"
+    if suffix == ".ckpt":
+        return "lightning"
+    if suffix in (".pt", ".pth"):
+        return "pt"
+    raise ValueError(f"Unsupported checkpoint format: {path}")
+
+
+def _coerce_arg(key, value):
+    if key == "causal":
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on")
+        return bool(value)
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            try:
+                return float(value)
+            except ValueError:
+                return value
+    return value
+
+
+def _args_from_metadata(metadata):
+    import json
+    args = {}
+    for k, v in (metadata or {}).items():
+        if k in ("n_heads", "mask_id", "seq_len", "length", "causal", "max_len",
+                 "vocab_size", "dim", "n_blocks"):
+            args[k] = _coerce_arg(k, v)
+        elif k in ("args", "config") and isinstance(v, str):
+            try:
+                parsed = json.loads(v)
+            except Exception:
+                continue
+            if isinstance(parsed, dict):
+                for ak, av in parsed.items():
+                    if ak in ("n_heads", "mask_id", "seq_len", "length", "causal",
+                              "max_len", "vocab_size", "dim", "n_blocks"):
+                        args[ak] = _coerce_arg(ak, av)
+    return args
+
+
+def _int_or_none(v):
+    if v is None:
+        return None
+    if torch.is_tensor(v):
+        if v.numel() != 1:
+            return None
+        v = v.item()
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_objective(args, extra=None):
+    if isinstance(extra, dict) and extra.get("objective") is not None:
+        if isinstance(extra["objective"], str):
+            return extra["objective"]
+    if isinstance(args, dict):
+        if args.get("objective") is not None:
+            return str(args["objective"])
+        if args.get("no_carry_over") or args.get("carry_over") is False:
+            return "d3pm"
+        if "T" in args:
+            try:
+                return "continuous-time subs" if int(args["T"]) == 0 else "discrete-time subs"
+            except (TypeError, ValueError):
+                pass
+    return "mdlm"
+
+
+def _looks_causal(keys):
+    keys = set(keys)
+    has_non_causal = any(
+        k.startswith("sigma_map.") or k.endswith("adaLN_modulation.weight")
+        or k.endswith("adaLN_modulation.bias")
+        for k in keys)
+    has_blocks = any(k.startswith("blocks.") for k in keys)
+    return has_blocks and not has_non_causal
+
+
+def _state_has_ema(keys):
+    return any(k == "ema" or k.startswith(("ema.", "ema_")) for k in keys)
+
+
+def _args_from_ckpt(ck):
+    args = {}
+    if not isinstance(ck, dict):
+        return args
+    for key in ("args", "config"):
+        if isinstance(ck.get(key), dict):
+            args.update(ck[key])
+    hp = ck.get("hyper_parameters")
+    if isinstance(hp, dict):
+        for key, value in hp.items():
+            if key in ("args", "config") and isinstance(value, dict):
+                args.update(value)
+            elif key in ("n_heads", "mask_id", "seq_len", "length", "causal",
+                         "max_len", "objective", "T", "no_carry_over", "carry_over"):
+                args[key] = value if key == "objective" else _coerce_arg(key, value)
+    for key in ("n_heads", "mask_id", "seq_len", "length", "causal", "objective"):
+        if key in ck and not isinstance(ck[key], (dict, list, tuple)):
+            args.setdefault(key, ck[key] if key == "objective" else _coerce_arg(key, ck[key]))
+    return args
+
+
+def _lightning_backbone_state(ck):
+    if isinstance(ck, dict):
+        sd = ck.get("state_dict")
+        if not isinstance(sd, dict):
+            sd = ck
+    else:
+        sd = ck
+    backbone = {k: v for k, v in sd.items()
+                if isinstance(k, str) and k.startswith("backbone.")}
+    if backbone:
+        sd = backbone
+    return _strip_state_dict_prefix(sd)
+
+
+def _flat_pt_parts(obj):
+    if not isinstance(obj, dict):
+        raise ValueError("flat checkpoint must be a dict")
+    if isinstance(obj.get("model"), dict):
+        base = obj["model"]
+    elif isinstance(obj.get("state_dict"), dict):
+        base = obj["state_dict"]
+    else:
+        base = {k: v for k, v in obj.items() if torch.is_tensor(v)}
+        if not base:
+            raise ValueError("could not find a model state dict in checkpoint")
+    base = _strip_state_dict_prefix(base)
+    ema = obj.get("ema")
+    args = obj.get("args") if isinstance(obj.get("args"), dict) else {}
+    return base, ema, args, obj
+
+
+def _ema_present(ema):
+    if ema is None:
+        return False
+    if isinstance(ema, dict):
+        if "shadow_params" in ema:
+            sp = ema["shadow_params"]
+            return isinstance(sp, (list, tuple, dict)) and len(sp) > 0
+        return len(ema) > 0
+    if hasattr(ema, "shadow_params"):
+        sp = ema.shadow_params
+        return sp is not None and len(sp) > 0
+    if isinstance(ema, (list, tuple)):
+        return len(ema) > 0
+    return bool(ema)
+
+
+def _ema_payload(ema):
+    """Extract EMA weights as ('state_dict', dict) or ('shadow', list), or None."""
+    if ema is None:
+        return None
+    if hasattr(ema, "shadow_params"):
+        sp = ema.shadow_params
+        if isinstance(sp, dict) and sp:
+            return ("state_dict", sp)
+        if isinstance(sp, (list, tuple)) and len(sp) > 0:
+            return ("shadow", list(sp))
+        return None
+    if isinstance(ema, dict):
+        if not ema:
+            return None
+        if "shadow_params" in ema:
+            sp = ema["shadow_params"]
+            if isinstance(sp, dict) and sp:
+                return ("state_dict", sp)
+            if isinstance(sp, (list, tuple)) and len(sp) > 0:
+                return ("shadow", list(sp))
+            return None
+        if any(torch.is_tensor(v) for v in ema.values()):
+            return ("state_dict", ema)
+        return None
+    if isinstance(ema, (list, tuple)) and len(ema) > 0:
+        return ("shadow", list(ema))
+    return None
+
+
+def _ema_shadow(ema):
+    parts = _ema_payload(ema)
+    return parts[1] if parts is not None else None
+
+
+def _apply_shadow_params(model, shadow):
+    if isinstance(shadow, dict):
+        sd = _strip_state_dict_prefix(shadow)
+        param_names = {k for k, _ in model.named_parameters()}
+        expected = set(model.state_dict().keys())
+        unexpected = [k for k in sd if k not in expected]
+        if unexpected:
+            raise ValueError(f"EMA state dict has unexpected keys: {unexpected[:3]}")
+        missing = sorted(param_names - set(sd.keys()))
+        if missing:
+            raise ValueError(f"EMA state dict is missing parameter keys: {missing[:3]}")
+        model.load_state_dict(sd, strict=False)
+        return True
+    if not isinstance(shadow, (list, tuple)) or len(shadow) == 0:
+        return False
+    params = list(model.parameters())
+    if len(shadow) != len(params):
+        raise ValueError(f"EMA shadow has {len(shadow)} tensors, model has {len(params)} parameters")
+    with torch.no_grad():
+        for p, s in zip(params, shadow):
+            if not torch.is_tensor(s) or p.shape != s.shape:
+                raise ValueError(f"EMA shadow shape mismatch: {p.shape} vs "
+                                 f"{getattr(s, 'shape', None)}")
+            p.copy_(s)
+    return True
+
+
+def _make_meta(source, path, fmt, state, args, params, step, objective, has_ema):
+    stripped = _strip_state_dict_prefix(state)
+    cfg_args = dict(args or {})
+    if "causal" not in cfg_args and _looks_causal(stripped.keys()):
+        cfg_args["causal"] = True
+    cfg = infer_dit_config(stripped, cfg_args)
+    return {
+        "source": str(source),
+        "resolved_path": str(path),
+        "format": fmt,
+        "vocab_size": cfg["vocab_size"],
+        "dim": cfg["dim"],
+        "n_blocks": cfg["n_blocks"],
+        "n_heads": cfg["n_heads"],
+        "cond_dim": cfg["cond_dim"],
+        "mask_id": cfg["mask_id"],
+        "max_len": cfg["max_len"],
+        "causal": cfg["causal"],
+        "params": int(params),
+        "step": step,
+        "objective": objective,
+        "tokenizer_hint": cfg["tokenizer_hint"],
+        "has_ema": bool(has_ema),
+    }
+
+
+def _inspect_resolved(path, source, fmt, want_state=False):
+    if fmt == "safetensors":
+        from safetensors import safe_open
+        with safe_open(str(path), framework="pt", device="cpu") as f:
+            metadata = f.metadata() or {}
+            keys = list(f.keys())
+            if want_state:
+                state = {k: f.get_tensor(k) for k in keys}
+                shapes = {k: _shape_of(v) for k, v in state.items()}
+            else:
+                state = None
+                shapes = {k: tuple(int(x) for x in f.get_slice(k).get_shape())
+                          for k in keys}
+        args = _args_from_metadata(metadata)
+        step = _int_or_none(metadata.get("step", metadata.get("global_step")))
+        objective = _extract_objective(args, metadata)
+        has_ema = _state_has_ema(keys)
+        meta = _make_meta(source, path, fmt, shapes, args, _sum_params(shapes),
+                          step, objective, has_ema)
+        return meta, state, None
+
+    if fmt == "lightning":
+        ck = _lenient_torch_load(path)
+        state = _lightning_backbone_state(ck)
+        args = _args_from_ckpt(ck)
+        step = _int_or_none(ck.get("step", ck.get("global_step"))
+                            if isinstance(ck, dict) else None)
+        objective = _extract_objective(args, ck if isinstance(ck, dict) else None)
+        ema = ck.get("ema") if isinstance(ck, dict) else None
+        has_ema = _ema_present(ema)
+        meta = _make_meta(source, path, fmt, state, args, _sum_params(state),
+                          step, objective, has_ema)
+        return meta, state, {"ckpt": ck, "ema": ema}
+
+    obj = _lenient_torch_load(path)
+    state, ema, args, extra = _flat_pt_parts(obj)
+    step = _int_or_none(extra.get("step"))
+    objective = _extract_objective(args, extra)
+    has_ema = _ema_present(ema)
+    meta = _make_meta(source, path, fmt, state, args, _sum_params(state),
+                      step, objective, has_ema)
+    return meta, state, {"ckpt": obj, "ema": ema}
+
+
+def inspect_checkpoint(source, cache_dir=None):
+    """Inspect a checkpoint on CPU without loading weights onto the GPU."""
+    path = _resolve_checkpoint(source, cache_dir)
+    fmt = _checkpoint_format(path)
+    meta, _, _ = _inspect_resolved(path, source, fmt, want_state=False)
+    return meta
+
+
+def load_checkpoint(source, device="cuda", causal=None, use_ema=True, cache_dir=None):
+    """Load any supported checkpoint into a DiT. Returns (model, meta)."""
+    path = _resolve_checkpoint(source, cache_dir)
+    fmt = _checkpoint_format(path)
+    meta, state, payload = _inspect_resolved(path, source, fmt, want_state=True)
+    model_causal = bool(causal) if causal is not None else bool(meta["causal"])
+    model = DiT(vocab=meta["vocab_size"], dim=meta["dim"],
+                n_blocks=meta["n_blocks"], n_heads=meta["n_heads"],
+                cond_dim=meta["cond_dim"], causal=model_causal)
+    state = _strip_state_dict_prefix(state)
+    model.load_state_dict(state, strict=True)
+    used_ema = False
+
+    if fmt in ("lightning", "pt") and use_ema and payload is not None:
+        parts = _ema_payload(payload.get("ema"))
+        if parts is not None:
+            _apply_shadow_params(model, parts[1])
+            used_ema = True
+
+    meta = dict(meta)
+    meta["causal"] = model_causal
+    meta["used_ema"] = bool(used_ema)
+    return model.to(device).eval(), meta
+
+
+def load_lightning_ckpt(path, causal=False, device="cuda"):
     """Official Lightning checkpoint (ar.ckpt or mdlm.ckpt), with EMA weights.
 
     The official sampler copies the EMA shadow parameters into the backbone
-    before sampling, so we do the same.
+    before sampling, so we do the same. If no EMA is stored, the base weights
+    are used.
     """
-    ck = torch.load(path, map_location="cpu", weights_only=False, pickle_module=_lenient_pickle)
-    sd = {k.removeprefix("backbone."): v for k, v in ck["state_dict"].items()
-          if k.startswith("backbone.")}
-    model = DiT(causal=causal)
+    ck = _lenient_torch_load(path)
+    sd = _lightning_backbone_state(ck)
+    cfg = infer_dit_config(sd)
+    model = DiT(vocab=cfg["vocab_size"], dim=cfg["dim"], n_blocks=cfg["n_blocks"],
+                n_heads=cfg["n_heads"], cond_dim=cfg["cond_dim"], causal=causal)
     model.load_state_dict(sd, strict=True)
-    shadow = ck["ema"]["shadow_params"]
-    params = [p for p in model.parameters() if p.requires_grad]
-    assert len(shadow) == len(params), (len(shadow), len(params))
-    with torch.no_grad():
-        for p, s in zip(params, shadow):
-            assert p.shape == s.shape, (p.shape, s.shape)
-            p.copy_(s)
+    ema = ck.get("ema") if isinstance(ck, dict) else None
+    shadow = _ema_shadow(ema)
+    if shadow is not None and _ema_present(ema):
+        _apply_shadow_params(model, shadow)
     return model.to(device).eval()
