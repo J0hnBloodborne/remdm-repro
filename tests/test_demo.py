@@ -1414,3 +1414,32 @@ def test_build_fixed_tensors_infilling(tmp_path):
 
     with pytest.raises(ValueError):
         demo.build_fixed_tensors(tok, "ts_cont", 16, " ".join(["story"] * 20), "")
+
+
+def test_favicon_and_tuning_snapshot_sanitization(tmp_path):
+    from fastapi.testclient import TestClient
+
+    real_ui = ROOT / "demo_ui"
+    runs_dir = tmp_path / "empty_runs"
+    runs_dir.mkdir()
+    app = demo.create_app(gpu_mode=False, runs_dir=runs_dir, ui_dir=real_ui)
+    client = TestClient(app)
+
+    fav = client.get("/favicon.ico")
+    assert fav.status_code == 200
+    assert "icon" in fav.headers.get("content-type", "")
+    assert len(fav.content) > 100
+
+    res = client.get("/api/results")
+    assert res.status_code == 200
+    body = res.json()
+    assert "tuning" in body
+    tuning = body["tuning"]
+    assert tuning["source"] == "demo_ui/tuning_snapshot.json"
+    assert len(tuning["results"]) >= 6
+    assert "eval_tokenizer" not in tuning
+    meta = tuning["checkpoint_meta"]
+    for forbidden in ("resolved_path", "path", "cwd", "checkpoint_path"):
+        assert forbidden not in meta
+    assert "C:" not in str(meta.get("source", "")) and "\\" not in str(meta.get("source", ""))
+

@@ -1267,7 +1267,7 @@ def _validate_stream_payload(payload: dict, mgr: ModelManager) -> StreamPlan:
             fixed_info = build_fixed_tensors(tok, name, length, start_text, end_text, spec=entry)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
-        except RuntimeError as exc:
+        except (RuntimeError, ImportError) as exc:
             raise HTTPException(status_code=503, detail=str(exc))
         tokenizers[name] = tok
         fixed[name] = fixed_info
@@ -1339,10 +1339,14 @@ def _load_tuning_payload(runs_dir: Path, ui_dir: Path) -> dict | None:
         if not isinstance(data, dict):
             continue
         data = dict(data)
+        data.pop("eval_tokenizer", None)
         meta = data.get("checkpoint_meta")
         if isinstance(meta, dict):
             redacted_keys = {"resolved_path", "path", "cwd", "checkpoint_path"}
             meta = {k: v for k, v in meta.items() if k not in redacted_keys}
+            src = meta.get("source")
+            if isinstance(src, str) and (Path(src).is_absolute() or "\\" in src or ":" in src):
+                meta["source"] = Path(src).parent.name or Path(src).name
             data["checkpoint_meta"] = meta
         data["source"] = (
             f"runs/tuning/{path.parent.name}/tuning_results.json"
@@ -1379,6 +1383,13 @@ def create_app(
         if not idx.exists():
             raise HTTPException(status_code=404, detail="demo_ui/index.html not found.")
         return FileResponse(idx)
+
+    @app.get("/favicon.ico")
+    def favicon():
+        ico = ui_dir / "favicon.ico"
+        if not ico.exists():
+            raise HTTPException(status_code=404, detail="favicon.ico not found.")
+        return FileResponse(ico, media_type="image/x-icon")
 
     @app.get("/api/status")
     def api_status():
@@ -1452,7 +1463,7 @@ def create_app(
 
         try:
             tok = mgr.get_tokenizer(model_name)
-        except (RuntimeError, ValueError) as exc:
+        except (RuntimeError, ValueError, ImportError) as exc:
             raise HTTPException(status_code=503, detail=str(exc))
 
         start_clean = str(payload.get("start_text", "") or "").strip()

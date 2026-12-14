@@ -1,7 +1,6 @@
 {
   "checkpoint_meta": {
     "source": "kuleshov-group/mdlm-owt",
-    "resolved_path": "kuleshov-group/mdlm-owt",
     "format": "safetensors",
     "vocab_size": 50258,
     "dim": 768,
