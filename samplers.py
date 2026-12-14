@@ -22,7 +22,7 @@ from model import MASK_ID
 
 @dataclass(frozen=True)
 class SamplerConfig:
-    sampler: str            # mdlm | remdm-cap | remdm-rescale | remdm-conf | remdm-loop | fb
+    sampler: str            # mdlm | remdm-cap | remdm-rescale | remdm-conf | remdm-loop | fb | remdm-repredict
     steps: int              # T
     nucleus_p: float = 0.9
     eta: float = 0.0
@@ -31,9 +31,13 @@ class SamplerConfig:
     alpha_on: float = 0.9
     length: int = 1024
     precision: str = "fp64"  # fp64 | fp32 | bf16-official (see nucleus_official_bf16)
+    repredict_every: int = 16
+    repredict_frac: float = 0.05
+    repredict_temp: float = 1.0
 
 
-SAMPLERS = ("mdlm", "remdm-cap", "remdm-rescale", "remdm-conf", "remdm-loop", "fb")
+SAMPLERS = ("mdlm", "remdm-cap", "remdm-rescale", "remdm-conf", "remdm-loop", "fb",
+            "remdm-repredict")
 EPS_T = 1e-5  # official sampling time grid: linspace(1, 1e-5, T + 1)
 
 
@@ -45,7 +49,7 @@ def step_probs(cfg, t, dt):
     remdm-conf, which sets it per position from stored confidences; its
     sigma_max is returned in its place as a float with a flag.
     """
-    if cfg.sampler == "remdm-loop":
+    if cfg.sampler in ("remdm-loop", "remdm-repredict"):
         if t > cfg.t_on:      # phase 1: MDLM draft down to alpha_on
             mc_t = 1 - (1 - t) * cfg.alpha_on / (1 - cfg.t_on)
             mc_s = 1 - (1 - t + dt) * cfg.alpha_on / (1 - cfg.t_on)
@@ -143,6 +147,58 @@ def nucleus_sample(logits, p, precision, generator, mask_id=MASK_ID):
     return tok, probs.gather(-1, tok[:, None]).squeeze(-1)
 
 
+_MAX_SURPRISAL = 14.0  # shared ceiling (~ -log(1e-6)) for draft & refreshed surprisal
+
+
+@torch.no_grad()
+def _repredict_refresh(model, x, conf, eligible, frac, generator, mask_id, nfe=None):
+    """Re-predict a probe of eligible positions and store surprisal in conf.
+
+    If ``nfe`` is a 1D tensor of length B, increments ``nfe[idx]`` in place;
+    always returns the number of probed sequences (for scalar callers).
+    """
+    probe = eligible & (
+        torch.rand(x.shape, device=x.device, dtype=torch.float64, generator=generator) < frac)
+    idx = probe.any(-1).nonzero().squeeze(-1)
+    if idx.numel() == 0:
+        return 0
+    x_probe = x[idx].clone()
+    probe_sub = probe[idx]
+    x_probe[probe_sub] = mask_id
+    h_probe = model.hidden(x_probe)
+    if nfe is not None:
+        nfe[idx] += 1
+    bi, li = probe_sub.nonzero(as_tuple=True)
+    logits = model.logits(h_probe[bi, li])
+    logits[:, mask_id] = -float("inf")
+    logp = torch.log_softmax(logits.float(), dim=-1)
+    tok = x[idx][bi, li]
+    tok_logp = logp.gather(-1, tok[:, None]).squeeze(-1)
+    conf[idx[bi], li] = (-tok_logp).clamp(0.0, _MAX_SURPRISAL)
+    return int(idx.numel())
+
+
+def _repredict_remask_probs(conf, eligible, sigma, temp):
+    """Per-position remask probabilities over eligible, matched to sigma."""
+    elig = eligible.to(dtype=torch.bool)
+    neg_inf = torch.full_like(conf, -float("inf"))
+    c = torch.where(elig, conf, neg_inf)
+    finite = torch.isfinite(c) & elig
+    row_has_finite = finite.any(-1, keepdim=True)
+    t = max(float(temp), 1e-4)
+    w = torch.softmax(c / t, dim=-1)
+    w = torch.where(row_has_finite, w, torch.zeros_like(w))
+    n_elig = elig.sum(-1, keepdim=True).to(w.dtype)
+    fallback = elig & ~row_has_finite
+    uniform = elig.to(w.dtype) / n_elig.clamp_min(1.0)
+    w = torch.where(fallback, uniform, w)
+    sig_in = sigma
+    if torch.is_tensor(sig_in) and sig_in.ndim == 1:
+        sig_in = sig_in[:, None]
+    sig = (sig_in * n_elig * w).clamp(0.0, 1.0)
+    return torch.where(elig, sig, torch.zeros_like(sig))
+
+
 @torch.no_grad()
 def sample(model, cfg, batch_size, generator, device="cuda", mask_id=MASK_ID, trace=None):
     """Generate batch_size sequences. Returns (tokens (B, L) int64, nfe (B,)).
@@ -171,15 +227,30 @@ def sample(model, cfg, batch_size, generator, device="cuda", mask_id=MASK_ID, tr
             nfe[idx] += 1
 
     # float32 grid, as the official code, so loop phase boundaries match
-    for t in torch.linspace(1, EPS_T, T + 1, dtype=torch.float32)[:-1].tolist():
+    phase2_step = 0
+    for step_idx, t in enumerate(
+        torch.linspace(1, EPS_T, T + 1, dtype=torch.float32)[:-1].tolist(), start=1
+    ):
         p_unmask, sigma = step_probs(cfg, t, dt)
         masked = x == mask_id
+        eligible = ~masked
+        if cfg.sampler == "remdm-repredict" and sigma > 0:
+            if cfg.repredict_every > 0 and phase2_step % cfg.repredict_every == 0:
+                _repredict_refresh(model, x, conf, eligible, cfg.repredict_frac,
+                                   generator, mask_id, nfe)
+            phase2_step += 1
         u = torch.rand((B, L), device=device, dtype=rdtype, generator=generator)
         if cfg.sampler == "remdm-conf":
             eta = torch.softmax(conf, dim=-1)       # conf = -inf at masked positions
             eta = torch.where(masked, 0.0, eta)
             sig = eta * conf_sigma_max(t, dt)
             remask = ~masked & (u < sig)
+        elif cfg.sampler == "remdm-repredict":
+            if sigma > 0:
+                sig = _repredict_remask_probs(conf, eligible, sigma, cfg.repredict_temp)
+                remask = eligible & (u < sig)
+            else:
+                remask = torch.zeros_like(eligible)
         else:
             remask = ~masked & (u < sigma)
         unmask = masked & (u < p_unmask)
@@ -191,7 +262,10 @@ def sample(model, cfg, batch_size, generator, device="cuda", mask_id=MASK_ID, tr
             logits = model.logits(hidden[bi, li])
             tok, ptok = nucleus_sample(logits, cfg.nucleus_p, cfg.precision, generator, mask_id)
             x[bi, li] = tok
-            conf[bi, li] = -ptok.float()
+            if cfg.sampler == "remdm-repredict":
+                conf[bi, li] = (-ptok.clamp_min(1e-6).log().float()).clamp(0.0, _MAX_SURPRISAL)
+            else:
+                conf[bi, li] = -ptok.float()
         x[remask] = mask_id
         conf[remask] = -float("inf")
         changed = unmask.any(-1) | remask.any(-1)
@@ -243,17 +317,32 @@ def iter_sample(model, cfg, generator, device="cuda", mask_id=MASK_ID, fixed=Non
             fresh = True
             nfe += 1
 
+    phase2_step = 0
     for step_idx, t in enumerate(
         torch.linspace(1, EPS_T, T + 1, dtype=torch.float32)[:-1].tolist(), start=1
     ):
         p_unmask, sigma = step_probs(cfg, t, dt)
         masked = x == mask_id
+        eligible = ~masked
+        if fixed_mask is not None:
+            eligible = eligible & ~fixed_mask
+        if cfg.sampler == "remdm-repredict" and sigma > 0:
+            if cfg.repredict_every > 0 and phase2_step % cfg.repredict_every == 0:
+                nfe += _repredict_refresh(model, x, conf, eligible, cfg.repredict_frac,
+                                          generator, mask_id)
+            phase2_step += 1
         u = torch.rand((1, L), device=device, dtype=rdtype, generator=generator)
         if cfg.sampler == "remdm-conf":
             eta = torch.softmax(conf, dim=-1)
             eta = torch.where(masked, 0.0, eta)
             sig = eta * conf_sigma_max(t, dt)
             remask = ~masked & (u < sig)
+        elif cfg.sampler == "remdm-repredict":
+            if sigma > 0:
+                sig = _repredict_remask_probs(conf, eligible, sigma, cfg.repredict_temp)
+                remask = eligible & (u < sig)
+            else:
+                remask = torch.zeros_like(eligible)
         else:
             remask = ~masked & (u < sigma)
         unmask = masked & (u < p_unmask)
@@ -268,7 +357,10 @@ def iter_sample(model, cfg, generator, device="cuda", mask_id=MASK_ID, fixed=Non
             logits = model.logits(hidden[bi, li])
             tok, ptok = nucleus_sample(logits, cfg.nucleus_p, cfg.precision, generator, mask_id)
             x[bi, li] = tok
-            conf[bi, li] = -ptok.float()
+            if cfg.sampler == "remdm-repredict":
+                conf[bi, li] = (-ptok.clamp_min(1e-6).log().float()).clamp(0.0, _MAX_SURPRISAL)
+            else:
+                conf[bi, li] = -ptok.float()
             unmasked_pairs = list(zip(li.tolist(), tok.tolist()))
 
         remasked_pos = []
