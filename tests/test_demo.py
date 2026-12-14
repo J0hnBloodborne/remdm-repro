@@ -2241,4 +2241,14 @@ def test_api_stream_client_disconnect_releases_lock(tmp_path, monkeypatch):
     assert not mgr.run_lock.locked()
 
 
+def test_prewarm_ar_backend_disables_safetensors_conversion(monkeypatch):
+    """_prewarm_ar_backend must disable background safetensors conversion threads safely."""
+    import os
+
+    monkeypatch.delenv("DISABLE_SAFETENSORS_CONVERSION", raising=False)
+    demo._prewarm_ar_backend()
+    assert os.environ.get("DISABLE_SAFETENSORS_CONVERSION") == "1"
+
+
+
 

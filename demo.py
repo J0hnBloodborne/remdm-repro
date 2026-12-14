@@ -13,6 +13,7 @@ import gc
 import itertools
 import json
 import math
+import os
 import re
 import threading
 import time
@@ -1193,6 +1194,7 @@ class ModelManager:
             except Exception:
                 m = model_mod.load_mdlm_owt(device=device)
         elif kind == "hf-ar":
+            os.environ.setdefault("DISABLE_SAFETENSORS_CONVERSION", "1")
             from transformers import AutoModelForCausalLM
 
             repo_id = str(entry.get("repo_id") or entry.get("tokenizer") or model_name)
@@ -2442,6 +2444,21 @@ def record_preset_replays(runs_dir: Path = DEFAULT_RUNS_DIR, ui_dir: Path = DEFA
     return out_paths
 
 
+def _prewarm_ar_backend() -> None:
+    """Import transformers modeling modules on the main thread before serving.
+
+    Prevents lazy native-DLL loading (e.g. scipy/OpenBLAS via modeling_utils)
+    inside SSE worker threads and disables background safetensors conversion
+    HTTP threads for legacy `.bin` checkpoints.
+    """
+    os.environ.setdefault("DISABLE_SAFETENSORS_CONVERSION", "1")
+    try:
+        import transformers.modeling_utils  # noqa: F401
+        from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: F401
+    except Exception:
+        pass
+
+
 def main():
     ap = argparse.ArgumentParser(description="ReMDM interactive demo server")
     ap.add_argument("--host", default="127.0.0.1")
@@ -2476,6 +2493,9 @@ def main():
         return
 
     import uvicorn
+
+    if not args.no_gpu:
+        _prewarm_ar_backend()
 
     app = create_app(
         gpu_mode=not args.no_gpu,
