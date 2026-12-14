@@ -12,9 +12,9 @@
       <span class="brand-title">ReMDM Lab</span>
       <span class="brand-meta">arXiv:2503.00307</span>
     </div>
-    <nav class="topbar-nav" aria-label="Primary views">
-      <button type="button" class="nav-tab is-active" data-tab="sampler" aria-selected="true">Sampler</button>
-      <button type="button" class="nav-tab" data-tab="results" aria-selected="false">Results</button>
+    <nav class="topbar-nav" role="tablist" aria-label="Primary views">
+      <button type="button" class="nav-tab is-active" role="tab" id="tab-sampler" data-tab="sampler" aria-selected="true" aria-controls="view-sampler" tabindex="0">Sampler</button>
+      <button type="button" class="nav-tab" role="tab" id="tab-results" data-tab="results" aria-selected="false" aria-controls="view-results" tabindex="-1">Results</button>
     </nav>
     <div class="topbar-status">
       <span id="hw-pill" class="hw-pill" title="Runtime compute status">
@@ -26,14 +26,14 @@
 
   <main class="workspace">
     <!-- SAMPLER VIEW -->
-    <section id="view-sampler" class="view view-sampler is-active" aria-label="Interactive diffusion sampler">
+    <section id="view-sampler" class="view view-sampler is-active" role="tabpanel" aria-labelledby="tab-sampler" tabindex="0">
       <aside class="control-rail" aria-label="Sampler controls">
         <div class="rail-section">
           <div class="field-row">
             <span class="field-label">Mode</span>
             <div class="seg-group" role="group" aria-label="Display mode">
-              <button type="button" class="seg-btn is-active" data-mode="compare">Compare</button>
-              <button type="button" class="seg-btn" data-mode="single">Single</button>
+              <button type="button" class="seg-btn is-active" data-mode="compare" aria-pressed="true">Compare</button>
+              <button type="button" class="seg-btn" data-mode="single" aria-pressed="false">Single</button>
             </div>
           </div>
 
@@ -44,6 +44,7 @@
               <option value="mdlm-owt">MDLM OpenWebText (169.6M)</option>
             </select>
           </label>
+          <div id="model-meta" class="model-meta" aria-live="polite"></div>
 
           <div class="field-grid-3">
             <label class="field">
@@ -60,6 +61,18 @@
               <span class="field-label">Seed</span>
               <input id="ctrl-seed" type="number" min="0" max="999999" step="1" value="42">
             </label>
+          </div>
+        </div>
+
+        <div class="rail-section">
+          <div class="section-head">
+            <span class="section-title">Presets</span>
+          </div>
+          <div id="preset-list" class="preset-row">
+            <button type="button" class="preset-btn" data-preset="mdlm-vs-loop">MDLM vs ReMDM-loop</button>
+            <button type="button" class="preset-btn" data-preset="fp64-vs-bf16">fp64 vs bf16</button>
+            <button type="button" class="preset-btn" data-preset="cont-vs-nocarry">ts_cont vs ts_disc_nocarry</button>
+            <button type="button" class="preset-btn" data-preset="middle-infill">Middle Infill</button>
           </div>
         </div>
 
@@ -90,16 +103,54 @@
               <span class="field-label">Precision</span>
               <select id="left-precision">
                 <option value="fp64" selected>fp64</option>
+                <option value="fp32">fp32</option>
                 <option value="bf16-official">bf16-official</option>
               </select>
             </label>
           </div>
+          <details class="sched" id="left-sched" hidden>
+            <summary class="sched-summary">Schedule knobs</summary>
+            <div class="field-grid-3">
+              <label class="field">
+                <span class="field-label">t_on</span>
+                <input id="left-t-on" type="number" min="0.02" max="0.98" step="0.01" value="0.55">
+              </label>
+              <label class="field">
+                <span class="field-label">t_off</span>
+                <input id="left-t-off" type="number" min="0.001" max="0.90" step="0.01" value="0.05">
+              </label>
+              <label class="field">
+                <span class="field-label">alpha_on</span>
+                <input id="left-alpha-on" type="number" min="0.10" max="0.99" step="0.01" value="0.90">
+              </label>
+            </div>
+            <div class="field-grid-3" id="left-repredict-row" hidden>
+              <label class="field">
+                <span class="field-label">every</span>
+                <input id="left-repredict-every" type="number" min="1" max="256" step="1" value="16">
+              </label>
+              <label class="field">
+                <span class="field-label">frac</span>
+                <input id="left-repredict-frac" type="number" min="0.01" max="1" step="0.01" value="0.05">
+              </label>
+              <label class="field">
+                <span class="field-label">temp</span>
+                <input id="left-repredict-temp" type="number" min="0.05" max="2" step="0.05" value="1.00">
+              </label>
+            </div>
+          </details>
         </div>
 
         <div class="rail-section" id="pane-ctrl-right">
           <div class="section-head">
             <span class="section-title">Right sampler</span>
           </div>
+          <label class="field">
+            <span class="field-label">Checkpoint</span>
+            <select id="right-model">
+              <option value="">Same as left</option>
+            </select>
+          </label>
           <label class="field">
             <select id="right-sampler">
               <option value="mdlm">MDLM</option>
@@ -123,10 +174,42 @@
               <span class="field-label">Precision</span>
               <select id="right-precision">
                 <option value="fp64" selected>fp64</option>
+                <option value="fp32">fp32</option>
                 <option value="bf16-official">bf16-official</option>
               </select>
             </label>
           </div>
+          <details class="sched" id="right-sched" hidden>
+            <summary class="sched-summary">Schedule knobs</summary>
+            <div class="field-grid-3">
+              <label class="field">
+                <span class="field-label">t_on</span>
+                <input id="right-t-on" type="number" min="0.02" max="0.98" step="0.01" value="0.55">
+              </label>
+              <label class="field">
+                <span class="field-label">t_off</span>
+                <input id="right-t-off" type="number" min="0.001" max="0.90" step="0.01" value="0.05">
+              </label>
+              <label class="field">
+                <span class="field-label">alpha_on</span>
+                <input id="right-alpha-on" type="number" min="0.10" max="0.99" step="0.01" value="0.90">
+              </label>
+            </div>
+            <div class="field-grid-3" id="right-repredict-row" hidden>
+              <label class="field">
+                <span class="field-label">every</span>
+                <input id="right-repredict-every" type="number" min="1" max="256" step="1" value="16">
+              </label>
+              <label class="field">
+                <span class="field-label">frac</span>
+                <input id="right-repredict-frac" type="number" min="0.01" max="1" step="0.01" value="0.05">
+              </label>
+              <label class="field">
+                <span class="field-label">temp</span>
+                <input id="right-repredict-temp" type="number" min="0.05" max="2" step="0.05" value="1.00">
+              </label>
+            </div>
+          </details>
         </div>
 
         <div class="rail-section">
@@ -142,6 +225,7 @@
             <span class="field-label">End text (pinned at suffix)</span>
             <textarea id="ctrl-end" rows="2" placeholder="Optional ending for middle infilling..."></textarea>
           </label>
+          <div id="budget-line" class="budget-line" role="status" aria-live="polite"></div>
         </div>
 
         <div class="rail-section rail-actions">
@@ -194,6 +278,14 @@
           </article>
         </div>
 
+        <div class="dynamics-frame" aria-label="Diffusion dynamics">
+          <div class="dynamics-head">
+            <span class="frame-title">Diffusion dynamics</span>
+            <span id="dynamics-summary" class="dynamics-summary"></span>
+          </div>
+          <div id="dynamics-host" class="svg-host dynamics-host"></div>
+        </div>
+
         <div class="scrubber-bar" aria-label="Timeline scrubber">
           <div class="transport-controls">
             <button type="button" id="btn-first" class="icon-btn" title="First step (Home)" aria-label="First step">|&lt;</button>
@@ -203,38 +295,42 @@
             <button type="button" id="btn-last" class="icon-btn" title="Final step (End)" aria-label="Final step">&gt;|</button>
           </div>
           <div class="speed-group" role="group" aria-label="Playback speed">
-            <button type="button" class="speed-btn" data-speed="1">1x</button>
-            <button type="button" class="speed-btn is-active" data-speed="3">3x</button>
-            <button type="button" class="speed-btn" data-speed="10">10x</button>
+            <button type="button" class="speed-btn" data-speed="1" aria-pressed="false">1x</button>
+            <button type="button" class="speed-btn is-active" data-speed="3" aria-pressed="true">3x</button>
+            <button type="button" class="speed-btn" data-speed="10" aria-pressed="false">10x</button>
           </div>
-          <input id="scrubber-range" class="scrubber-range" type="range" min="0" max="0" value="0" aria-label="Diffusion step">
+          <input id="scrubber-range" class="scrubber-range" type="range" min="0" max="0" value="0" aria-label="Diffusion step" aria-valuetext="Step 0 of 0">
           <span id="scrubber-readout" class="scrubber-readout">0 / 0</span>
+          <button type="button" id="btn-export" class="icon-btn btn-export" title="Download the current trace as JSON" aria-label="Export trace as JSON">Export JSON</button>
         </div>
 
         <div class="inspector-bar" aria-live="polite">
           <div id="inspector-content" class="inspector-content">
             Hover or click any token to inspect its unmask and remask history.
           </div>
-          <button type="button" id="btn-next-revised" class="text-btn" hidden>Inspect revised token</button>
+          <div class="inspector-actions">
+            <button type="button" id="btn-lowest-conf" class="text-btn" hidden>Lowest confidence</button>
+            <button type="button" id="btn-next-revised" class="text-btn" hidden>Inspect revised token</button>
+          </div>
         </div>
       </div>
     </section>
 
     <!-- RESULTS VIEW -->
-    <section id="view-results" class="view view-results" aria-label="Measured reproduction results">
+    <section id="view-results" class="view view-results" role="tabpanel" aria-labelledby="tab-results" tabindex="0">
       <div class="subtab-bar">
         <div class="subtab-nav" role="tablist" aria-label="Result figures">
-          <button type="button" class="subtab-btn is-active" role="tab" data-subtab="table1" aria-selected="true">Table 1 &amp; Precision</button>
-          <button type="button" class="subtab-btn" role="tab" data-subtab="matched" aria-selected="false">Matched Entropy &amp; NFE</button>
-          <button type="button" class="subtab-btn" role="tab" data-subtab="diagnostic" aria-selected="false">Corruption Diagnostic</button>
-          <button type="button" class="subtab-btn" role="tab" data-subtab="tinystories" aria-selected="false">TinyStories Ablation</button>
+          <button type="button" class="subtab-btn is-active" role="tab" id="subtab-btn-table1" data-subtab="table1" aria-selected="true" aria-controls="subtab-table1" tabindex="0">Table 1 &amp; Precision</button>
+          <button type="button" class="subtab-btn" role="tab" id="subtab-btn-matched" data-subtab="matched" aria-selected="false" aria-controls="subtab-matched" tabindex="-1">Matched Entropy &amp; NFE</button>
+          <button type="button" class="subtab-btn" role="tab" id="subtab-btn-diagnostic" data-subtab="diagnostic" aria-selected="false" aria-controls="subtab-diagnostic" tabindex="-1">Corruption Diagnostic</button>
+          <button type="button" class="subtab-btn" role="tab" id="subtab-btn-tinystories" data-subtab="tinystories" aria-selected="false" aria-controls="subtab-tinystories" tabindex="-1">TinyStories Ablation</button>
+          <button type="button" class="subtab-btn" role="tab" id="subtab-btn-tuning" data-subtab="tuning" aria-selected="false" aria-controls="subtab-tuning" tabindex="-1" hidden>Tuning Sweep</button>
         </div>
         <span id="results-source-badge" class="results-source"></span>
       </div>
 
       <div class="results-body">
-        <!-- Sub-tab 1: Table 1 & Precision -->
-        <div id="subtab-table1" class="subtab-panel is-active">
+        <div id="subtab-table1" class="subtab-panel is-active" role="tabpanel" aria-labelledby="subtab-btn-table1">
           <div class="figure-header">
             <div>
               <h2>Table 1 Reproduction and bf16 Top-p Numerics</h2>
@@ -243,9 +339,9 @@
               </p>
             </div>
             <div class="seg-group" id="table1-metric-toggle" role="group" aria-label="Table 1 chart metric">
-              <button type="button" class="seg-btn is-active" data-metric="mauve">MAUVE</button>
-              <button type="button" class="seg-btn" data-metric="gen_ppl">Gen PPL</button>
-              <button type="button" class="seg-btn" data-metric="entropy">Entropy</button>
+              <button type="button" class="seg-btn is-active" data-metric="mauve" aria-pressed="true">MAUVE</button>
+              <button type="button" class="seg-btn" data-metric="gen_ppl" aria-pressed="false">Gen PPL</button>
+              <button type="button" class="seg-btn" data-metric="entropy" aria-pressed="false">Entropy</button>
             </div>
           </div>
           <div class="results-split-table1">
@@ -258,8 +354,7 @@
           </div>
         </div>
 
-        <!-- Sub-tab 2: Matched Entropy & NFE -->
-        <div id="subtab-matched" class="subtab-panel">
+        <div id="subtab-matched" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-btn-matched">
           <div class="figure-header">
             <div>
               <h2>Matched-Entropy Frontier and Compute (NFE) Check</h2>
@@ -268,8 +363,8 @@
               </p>
             </div>
             <div class="seg-group" id="matched-metric-toggle" role="group" aria-label="Matched entropy y-axis">
-              <button type="button" class="seg-btn is-active" data-metric="mauve">MAUVE</button>
-              <button type="button" class="seg-btn" data-metric="gen_ppl">Gen PPL</button>
+              <button type="button" class="seg-btn is-active" data-metric="mauve" aria-pressed="true">MAUVE</button>
+              <button type="button" class="seg-btn" data-metric="gen_ppl" aria-pressed="false">Gen PPL</button>
             </div>
           </div>
           <div class="results-split-even">
@@ -284,14 +379,11 @@
           </div>
         </div>
 
-        <!-- Sub-tab 3: Corruption Diagnostic -->
-        <div id="subtab-diagnostic" class="subtab-panel">
+        <div id="subtab-diagnostic" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-btn-diagnostic">
           <div class="figure-header">
             <div>
               <h2>Corruption Diagnostic on OWT Validation Blocks</h2>
-              <p class="figure-caption">
-                500 validation blocks (511,000 tokens) with 5% random unigram token replacements scored by mdlm-owt under three confidence signals.
-              </p>
+              <p class="figure-caption" id="diag-caption"></p>
             </div>
           </div>
           <div class="results-split-diag">
@@ -301,22 +393,15 @@
             </div>
             <div class="prose-panel">
               <h3>Why raw unmasked logits lag behind re-prediction</h3>
-              <p>
-                Under SUBS carry-over parameterization, the denoiser loss applies only to masked positions. Unmasked input tokens copy directly to the output distribution and never receive gradient updates during training, leaving raw unmasked logits at 0.789 AUROC.
-              </p>
-              <p>
-                ReMDM-conf stores each token's confidence at the earlier step when it was first unmasked under partial context (0.925 AUROC). That confidence becomes stale once the rest of the sentence fills in.
-              </p>
-              <p>
-                Re-masking a sparse 2% subset and re-evaluating the denoiser with 98% visible context brings detection accuracy to 0.993 AUROC.
-              </p>
+              <p id="diag-prose-raw"></p>
+              <p id="diag-prose-placed"></p>
+              <p id="diag-prose-repredict"></p>
               <table id="table-diagnostic" class="booktabs compact-table"></table>
             </div>
           </div>
         </div>
 
-        <!-- Sub-tab 4: TinyStories Ablation -->
-        <div id="subtab-tinystories" class="subtab-panel">
+        <div id="subtab-tinystories" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-btn-tinystories">
           <div class="figure-header">
             <div>
               <h2>From-Scratch TinyStories Objective Ablation (36.9M DiT)</h2>
@@ -337,6 +422,28 @@
                 <li><strong>Continuous vs discrete bound:</strong> Continuous-time SUBS is tighter by 0.003 nats (0.017 PPL) on every checkpoint.</li>
                 <li><strong>Carry-over cost and t = 0 term:</strong> Removing carry-over adds a second forward pass per step (1.76x wall time: 11.01 h vs 6.24 h) and drives t = 0 reconstruction NLL from 0.28 down to 0.0000.</li>
               </ul>
+            </div>
+          </div>
+        </div>
+
+        <div id="subtab-tuning" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-btn-tuning">
+          <div class="figure-header">
+            <div>
+              <h2>Sampler Tuning Sweep</h2>
+              <p class="figure-caption" id="tuning-caption"></p>
+            </div>
+            <div class="seg-group" id="tuning-metric-toggle" role="group" aria-label="Tuning sweep y-axis">
+              <button type="button" class="seg-btn is-active" data-metric="gen_ppl" aria-pressed="true">Gen PPL</button>
+              <button type="button" class="seg-btn" data-metric="nfe" aria-pressed="false">NFE</button>
+            </div>
+          </div>
+          <div class="results-split-tuning">
+            <div class="chart-frame">
+              <div class="frame-title">Entropy vs Quality / Compute</div>
+              <div id="chart-tuning" class="svg-host"></div>
+            </div>
+            <div class="table-frame">
+              <table id="table-tuning" class="booktabs compact-table"></table>
             </div>
           </div>
         </div>

@@ -1156,3 +1156,179 @@ textarea:focus-visible,
     grid-template-columns: 1fr;
   }
 }
+
+/* ============================================================
+ * Issue #9: checkpoint picker, tuning knobs, dynamics figure
+ * ============================================================ */
+
+[hidden] {
+  display: none !important;
+}
+
+.model-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+}
+
+.model-meta .meta-unavailable {
+  color: var(--revised-ink);
+}
+
+.preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.preset-btn {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 8px;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.preset-btn:hover:not(:disabled) {
+  border-color: #94a3b8;
+  color: var(--ink);
+}
+
+.preset-btn:disabled {
+  color: var(--ink-muted);
+  cursor: not-allowed;
+  background: #edf1f6;
+}
+
+.budget-line {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.budget-line.is-over {
+  color: #b91c1c;
+  font-weight: 600;
+}
+
+.sched {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  padding: 4px 7px 6px;
+}
+
+.sched-summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  list-style-position: outside;
+}
+
+.sched[open] .sched-summary {
+  margin-bottom: 6px;
+  color: var(--ink);
+}
+
+.sched .field-grid-3 + .field-grid-3 {
+  margin-top: 6px;
+}
+
+.dynamics-frame {
+  flex-shrink: 0;
+  padding: 8px 20px 6px;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
+
+.dynamics-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 2px;
+}
+
+.dynamics-summary {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-secondary);
+}
+
+.dynamics-host svg {
+  max-height: 110px;
+}
+
+.btn-export {
+  font-family: var(--font-ui);
+  font-size: 12px;
+  padding: 0 10px;
+  white-space: nowrap;
+}
+
+.inspector-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-shrink: 0;
+}
+
+.insp-conf {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  margin-left: 4px;
+}
+
+.results-split-tuning {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+  gap: 20px;
+  align-items: start;
+}
+
+.booktabs th.sortable {
+  cursor: pointer;
+  user-select: none;
+}
+
+.booktabs th.sortable:hover {
+  color: var(--fresh-ink);
+}
+
+.booktabs th .sort-ind {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--ink-muted);
+  margin-left: 3px;
+}
+
+.tok[tabindex] {
+  outline-offset: 1px;
+}
+
+@media (max-width: 960px) {
+  .results-split-tuning {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}
