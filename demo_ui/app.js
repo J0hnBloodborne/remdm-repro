@@ -23,6 +23,7 @@ const SAMPLER_LABELS = {
   "remdm-conf": "ReMDM-conf",
   "remdm-rescale": "ReMDM-rescale",
   "remdm-repredict": "ReMDM-repredict",
+  ar: "AR (left-to-right)",
 };
 const EOS_GLYPH = "\u00b6";
 
@@ -83,6 +84,38 @@ const PRESETS = {
     left: { sampler: "mdlm", eta: 0.0, nucleus_p: 0.9, precision: "fp64" },
     right: { sampler: "remdm-cap", eta: 0.04, nucleus_p: 0.9, precision: "fp64" },
   },
+  "owt-diff-vs-ar": {
+    mode: "compare",
+    model: "mdlm-owt",
+    rightModel: "gpt2-ar",
+    length: 256,
+    steps: 128,
+    seed: 42,
+    start_text: "Researchers studying discrete diffusion models noticed that",
+    end_text: "",
+    left: {
+      sampler: "remdm-loop",
+      eta: 0.02,
+      nucleus_p: 0.9,
+      precision: "fp64",
+      t_on: 0.55,
+      t_off: 0.05,
+      alpha_on: 0.9,
+    },
+    right: { sampler: "ar", eta: 0.0, nucleus_p: 0.9, precision: "fp64" },
+  },
+  "ts-diff-vs-ar": {
+    mode: "compare",
+    model: "ts_cont",
+    rightModel: "ts-ar",
+    length: 256,
+    steps: 128,
+    seed: 7,
+    start_text: "Once upon a time, a curious little fox",
+    end_text: "",
+    left: { sampler: "remdm-cap", eta: 0.04, nucleus_p: 0.9, precision: "fp64" },
+    right: { sampler: "ar", eta: 0.0, nucleus_p: 0.9, precision: "fp64" },
+  },
 };
 
 const state = {
@@ -104,6 +137,9 @@ const state = {
   speed: 3,
   playTimer: null,
   streamAbort: null,
+  busyPollTimer: null,
+  stopForceTimer: null,
+  stopping: false,
   hoveredToken: null,  // { pane, pos }
   pinnedToken: null,   // { pane, pos }
   revisedCursor: -1,
@@ -243,6 +279,35 @@ function initTabs() {
 /* ============================================================
  * Controls, Checkpoints, Presets & Tokenizer Budget
  * ============================================================ */
+function getEffectiveModelId(side) {
+  if (side === "right" && state.mode === "compare") {
+    return $("right-model")?.value || $("ctrl-model")?.value || "";
+  }
+  return $("ctrl-model")?.value || "";
+}
+
+function isArModel(modelId) {
+  return state.status?.models?.[modelId]?.paradigm === "ar";
+}
+
+function specParadigm(spec) {
+  if (spec?.paradigm === "ar") return "ar";
+  if (spec?.paradigm === "diffusion") return "diffusion";
+  return "";
+}
+
+function paradigmBadgeHtml(spec) {
+  const paradigm = specParadigm(spec);
+  if (!paradigm) return "";
+  const cls = paradigm === "ar" ? "is-ar" : "is-diffusion";
+  const label = paradigm === "ar" ? "AR" : "Diffusion";
+  const title =
+    paradigm === "ar"
+      ? "Autoregressive: left-to-right decoding, no remasking"
+      : "Diffusion: iterative unmasking with remasking";
+  return `<span class="paradigm-badge ${cls}" title="${escHtml(title)}">${label}</span>`;
+}
+
 function populateSelectorsFromStatus() {
   if (!state.status) return;
   const models = state.status.models || {};
@@ -254,12 +319,19 @@ function populateSelectorsFromStatus() {
     const prevLeft = leftSel.value;
     const prevRight = rightSel.value;
 
-    leftSel.innerHTML = entries
-      .map(([id, spec]) => {
-        const suffix = spec.available === false ? " (unavailable)" : "";
-        return `<option value="${escHtml(id)}">${escHtml((spec.label || id) + suffix)}</option>`;
-      })
+    const optionHtml = ([id, spec]) => {
+      const suffix = spec.available === false ? " (unavailable)" : "";
+      return `<option value="${escHtml(id)}">${escHtml((spec.label || id) + suffix)}</option>`;
+    };
+    const modelGroups = [
+      { label: "Diffusion (MDLM)", items: entries.filter(([, spec]) => spec?.paradigm !== "ar") },
+      { label: "Autoregressive (AR)", items: entries.filter(([, spec]) => spec?.paradigm === "ar") },
+    ].filter((g) => g.items.length > 0);
+    const groupedHtml = modelGroups
+      .map((g) => `<optgroup label="${escHtml(g.label)}">${g.items.map(optionHtml).join("")}</optgroup>`)
       .join("");
+
+    leftSel.innerHTML = groupedHtml;
     if (models[prevLeft]) {
       leftSel.value = prevLeft;
     } else {
@@ -267,26 +339,21 @@ function populateSelectorsFromStatus() {
       leftSel.value = firstAvail ? firstAvail[0] : entries[0][0];
     }
 
-    rightSel.innerHTML =
-      `<option value="">Same as left</option>` +
-      entries
-        .map(([id, spec]) => {
-          const suffix = spec.available === false ? " (unavailable)" : "";
-          return `<option value="${escHtml(id)}">${escHtml((spec.label || id) + suffix)}</option>`;
-        })
-        .join("");
+    rightSel.innerHTML = `<option value="">Same as left</option>` + groupedHtml;
     rightSel.value = prevRight && models[prevRight] ? prevRight : "";
   }
 
   const samplers = Array.isArray(state.status.samplers) ? state.status.samplers : null;
   if (samplers && samplers.length) {
+    // "ar" is not a free sampler choice: syncPaneParadigm() injects it only for AR checkpoints.
+    const baseSamplers = samplers.filter((s) => s !== "ar");
     for (const side of ["left", "right"]) {
       const sel = $(`${side}-sampler`);
       const prev = sel.value;
-      sel.innerHTML = samplers
+      sel.innerHTML = baseSamplers
         .map((s) => `<option value="${escHtml(s)}">${escHtml(SAMPLER_LABELS[s] || s)}</option>`)
         .join("");
-      if (samplers.includes(prev)) sel.value = prev;
+      if (baseSamplers.includes(prev)) sel.value = prev;
     }
   }
 
@@ -303,7 +370,10 @@ function populateSelectorsFromStatus() {
   }
 
   syncPresetAvailability();
+  syncPaneParadigm("left");
+  syncPaneParadigm("right");
   updateModelMeta();
+  syncArSuffixNotice();
 }
 
 function syncPresetAvailability() {
@@ -312,7 +382,7 @@ function syncPresetAvailability() {
     const preset = PRESETS[btn.dataset.preset];
     if (!preset) return;
     const needed = [preset.model, preset.rightModel].filter(Boolean);
-    const missing = needed.filter((id) => !models[id]);
+    const missing = needed.filter((id) => !models[id] || models[id].available === false);
     btn.disabled = missing.length > 0;
     btn.title = missing.length > 0 ? `Requires checkpoint: ${missing.join(", ")}` : "";
   });
@@ -343,13 +413,13 @@ function updateModelMeta() {
     return;
   }
 
-  let html = escHtml(formatSpecLine(leftId, leftSpec));
+  let html = `${paradigmBadgeHtml(leftSpec)}${escHtml(formatSpecLine(leftId, leftSpec))}`;
   if (leftSpec.available === false) {
     const reason = leftSpec.unavailable_reason || "checkpoint missing";
     html += ` <span class="meta-unavailable">(${escHtml(reason)})</span>`;
   }
   if (rightSpec && rightId !== leftId) {
-    html += `<br>Right: ${escHtml(formatSpecLine(rightId, rightSpec))}`;
+    html += `<br>Right: ${paradigmBadgeHtml(rightSpec)}${escHtml(formatSpecLine(rightId, rightSpec))}`;
     if (rightSpec.available === false) {
       const reason = rightSpec.unavailable_reason || "checkpoint missing";
       html += ` <span class="meta-unavailable">(${escHtml(reason)})</span>`;
@@ -359,7 +429,8 @@ function updateModelMeta() {
   updateGenerateButton();
 }
 
-function setMode(mode) {
+function setMode(mode, opts = {}) {
+  const skipBudgetCheck = Boolean(opts.skipBudgetCheck);
   state.mode = mode;
   document.querySelectorAll("[data-mode]").forEach((b) => {
     const active = b.dataset.mode === mode;
@@ -368,9 +439,14 @@ function setMode(mode) {
   });
   $("pane-ctrl-right").hidden = mode !== "compare";
   $("panes-grid").classList.toggle("is-compare", mode === "compare");
+  syncPaneParadigm("left");
+  syncPaneParadigm("right");
   syncModelLengths();
   updateModelMeta();
-  scheduleBudgetCheck();
+  syncArSuffixNotice();
+  if (!skipBudgetCheck) {
+    scheduleBudgetCheck();
+  }
 }
 
 function syncModelLengths(preserveLength = null) {
@@ -402,26 +478,95 @@ function syncModelLengths(preserveLength = null) {
 }
 
 function syncEtaControl(side) {
-  const sampler = $(`${side}-sampler`).value;
+  const sel = $(`${side}-sampler`);
+  const sampler = sel ? sel.value : "";
+  const prevSampler = sel?.dataset.prevSampler || "";
+  if (sel) sel.dataset.prevSampler = sampler;
+
+  const isAr = sampler === "ar";
   const etaInput = $(`${side}-eta`);
-  const usesEta = ETA_SAMPLERS.has(sampler);
+  const usesEta = !isAr && ETA_SAMPLERS.has(sampler);
   etaInput.disabled = !usesEta;
   if (!usesEta) {
     etaInput.value = "0.00";
-  } else if (Number(etaInput.value) === 0) {
-    etaInput.value = (DEFAULT_ETA[sampler] ?? 0.04).toFixed(2);
+  } else {
+    const cur = Number(etaInput.value);
+    const prevDefault = prevSampler ? DEFAULT_ETA[prevSampler] : undefined;
+    const isPrevDefault = prevDefault !== undefined && Math.abs(cur - prevDefault) < 1e-6;
+    if (!Number.isFinite(cur) || cur <= 0 || cur > 1 || (prevSampler && prevSampler !== sampler && isPrevDefault)) {
+      etaInput.value = (DEFAULT_ETA[sampler] ?? 0.04).toFixed(2);
+    }
   }
 
   const schedEl = $(`${side}-sched`);
   if (schedEl) {
-    const usesSched = SCHED_SAMPLERS.has(sampler);
+    const usesSched = !isAr && SCHED_SAMPLERS.has(sampler);
     schedEl.hidden = !usesSched;
     if (!usesSched) schedEl.open = false;
   }
   const repRow = $(`${side}-repredict-row`);
   if (repRow) {
-    repRow.hidden = sampler !== "remdm-repredict";
+    repRow.hidden = isAr || sampler !== "remdm-repredict";
   }
+
+  // AR still uses nucleus sampling and a numeric precision, so those stay editable.
+  const pInput = $(`${side}-p`);
+  if (pInput) pInput.disabled = false;
+  const precSel = $(`${side}-precision`);
+  if (precSel) precSel.disabled = false;
+}
+
+function syncPaneParadigm(side) {
+  const sel = $(`${side}-sampler`);
+  if (!sel) return;
+  const ar = isArModel(getEffectiveModelId(side));
+  let arOpt = [...sel.options].find((o) => o.value === "ar") || null;
+
+  if (ar) {
+    if (!arOpt) {
+      arOpt = document.createElement("option");
+      arOpt.value = "ar";
+      arOpt.textContent = "Autoregressive (left-to-right)";
+      sel.appendChild(arOpt);
+    }
+    if (sel.value !== "ar") {
+      if (sel.value) sel.dataset.lastDiffSampler = sel.value;
+      sel.value = "ar";
+    }
+    sel.disabled = true;
+    sel.title = "Autoregressive models decode left-to-right (no diffusion remasking)";
+  } else {
+    if (arOpt) arOpt.remove();
+    sel.disabled = false;
+    sel.removeAttribute("title");
+    if (!sel.value || sel.value === "ar") {
+      const fallback = side === "right" ? "remdm-cap" : "mdlm";
+      const want = sel.dataset.lastDiffSampler || fallback;
+      const has = [...sel.options].some((o) => o.value === want);
+      sel.value = has ? want : sel.options[0]?.value || "";
+    }
+  }
+  syncEtaControl(side);
+}
+
+function syncArSuffixNotice() {
+  const note = $("ar-suffix-note");
+  if (!note) return;
+  const endText = ($("ctrl-end")?.value || "").trim();
+  const compare = state.mode === "compare";
+  const leftAr = isArModel(getEffectiveModelId("left"));
+  const rightAr = compare ? isArModel(getEffectiveModelId("right")) : false;
+  const anyAr = leftAr || rightAr;
+  const allAr = leftAr && (!compare || rightAr);
+
+  let msg = "";
+  if (endText && anyAr) {
+    msg = allAr
+      ? "Autoregressive models generate left-to-right only \u2014 ending text is ignored."
+      : "Ending text pins the Diffusion pane for middle infilling; the AR pane generates left-to-right from Start text only.";
+  }
+  note.textContent = msg;
+  note.hidden = !msg;
 }
 
 function syncPaneControls(side, paneMeta) {
@@ -429,6 +574,7 @@ function syncPaneControls(side, paneMeta) {
   const sel = $(`${side}-sampler`);
   if (paneMeta.sampler && [...sel.options].some((o) => o.value === paneMeta.sampler)) {
     sel.value = paneMeta.sampler;
+    sel.dataset.prevSampler = paneMeta.sampler;
   }
   $(`${side}-eta`).value = Number(paneMeta.eta ?? 0).toFixed(2);
   $(`${side}-p`).value = Number(paneMeta.nucleus_p ?? 0.9).toFixed(2);
@@ -467,7 +613,10 @@ function syncRailFromMeta(meta) {
   $("ctrl-end").value = meta.end_text || "";
   syncPaneControls("left", meta.left);
   syncPaneControls("right", meta.right);
+  syncPaneParadigm("left");
+  syncPaneParadigm("right");
   updateModelMeta();
+  syncArSuffixNotice();
   scheduleBudgetCheck();
 }
 
@@ -559,7 +708,8 @@ async function checkTokenBudget() {
         lineEl.textContent = chosen.message;
       } else {
         const prefix = modelsToCheck.length > 1 ? `${chosen.model}: ` : "";
-        lineEl.textContent = `${prefix}${chosen.used} / ${chosen.max_allowed} prompt tokens (${chosen.start_tokens} start, ${chosen.end_tokens} end)`;
+        const arNote = responses.some((r) => r.ar_suffix_ignored) ? " · end ignored (AR)" : "";
+        lineEl.textContent = `${prefix}${chosen.used} / ${chosen.max_allowed} prompt tokens (${chosen.start_tokens} start, ${chosen.end_tokens} end)${arNote}`;
       }
     }
     updateGenerateButton();
@@ -570,6 +720,14 @@ async function checkTokenBudget() {
   }
 }
 
+function paneParadigm(paneMeta) {
+  if (!paneMeta) return "";
+  if (paneMeta.paradigm === "ar" || paneMeta.sampler === "ar") return "ar";
+  if (paneMeta.paradigm === "diffusion") return "diffusion";
+  if (paneMeta.model && isArModel(paneMeta.model)) return "ar";
+  return paneMeta.sampler ? "diffusion" : "";
+}
+
 function formatPaneTitle(sideLabel, paneMeta, meta = null) {
   if (!paneMeta) return sideLabel;
   const parts = [];
@@ -578,18 +736,62 @@ function formatPaneTitle(sideLabel, paneMeta, meta = null) {
   if (meta?.mode === "compare" && leftModel && rightModel && leftModel !== rightModel && paneMeta.model) {
     parts.push(paneMeta.model);
   }
-  parts.push(paneMeta.sampler);
-  if (ETA_SAMPLERS.has(paneMeta.sampler)) {
-    parts.push(`η=${Number(paneMeta.eta)}`);
+  if (paneParadigm(paneMeta) === "ar") {
+    // AR has no sampler choice and no eta: show the paradigm instead of a raw sampler id.
+    parts.push("AR");
+  } else {
+    if (paneMeta.sampler) parts.push(paneMeta.sampler);
+    if (ETA_SAMPLERS.has(paneMeta.sampler)) {
+      parts.push(`η=${Number(paneMeta.eta)}`);
+    }
   }
-  parts.push(`p=${Number(paneMeta.nucleus_p)}`);
-  parts.push(paneMeta.precision === "bf16-official" ? "bf16" : paneMeta.precision);
+  const p = Number(paneMeta.nucleus_p);
+  if (Number.isFinite(p)) parts.push(`p=${p}`);
+  if (paneMeta.precision) {
+    parts.push(paneMeta.precision === "bf16-official" ? "bf16" : paneMeta.precision);
+  }
   return `${sideLabel}: ${parts.join(" · ")}`;
+}
+
+function updatePaneHeaders(meta) {
+  if (!meta) return;
+  for (const [side, label] of [["left", "Left"], ["right", "Right"]]) {
+    const paneMeta = meta[side];
+    const titleEl = $(`pane-${side}-title`);
+    if (titleEl) titleEl.textContent = formatPaneTitle(label, paneMeta, meta);
+
+    const badge = $(`pane-${side}-paradigm`);
+    if (badge) {
+      const paradigm = paneParadigm(paneMeta);
+      if (paradigm) {
+        badge.textContent = paradigm === "ar" ? "AR" : "Diffusion";
+        badge.className = `paradigm-badge ${paradigm === "ar" ? "is-ar" : "is-diffusion"}`;
+        badge.title =
+          paradigm === "ar"
+            ? "Autoregressive: left-to-right decoding, no remasking"
+            : "Diffusion: iterative unmasking with remasking";
+        badge.hidden = false;
+      } else {
+        badge.textContent = "";
+        badge.hidden = true;
+      }
+    }
+
+    const tag = $(`pane-${side}-prefix-tag`);
+    if (tag) tag.hidden = !(paneMeta && paneMeta.ar_suffix_ignored);
+  }
 }
 
 function updateGenerateButton() {
   const genBtn = $("btn-generate");
-  if (!genBtn || !state.status) return;
+  const stopBtn = $("btn-stop");
+  const isRunning = state.busy || Boolean(state.streamAbort);
+  if (stopBtn) stopBtn.disabled = !isRunning;
+  if (!genBtn) return;
+  if (!state.status) {
+    genBtn.disabled = true;
+    return;
+  }
   const models = state.status.models || {};
   const leftModel = $("ctrl-model")?.value;
   const rightModel = state.mode === "compare" ? $("right-model")?.value || leftModel : null;
@@ -599,7 +801,7 @@ function updateGenerateButton() {
   if (!state.status.gpu_mode) {
     genBtn.disabled = true;
     genBtn.title = "Live GPU sampling is disabled (--no-gpu or no CUDA). Load a Saved Replay instead.";
-  } else if (state.busy) {
+  } else if (isRunning) {
     genBtn.disabled = true;
     genBtn.title = "Generation in progress.";
   } else if (!state.budgetOk) {
@@ -613,25 +815,63 @@ function updateGenerateButton() {
     genBtn.disabled = false;
     genBtn.title = "";
   }
-  $("btn-stop").disabled = !state.busy;
+}
+
+function stopBusyPoll() {
+  if (state.busyPollTimer) {
+    clearTimeout(state.busyPollTimer);
+    state.busyPollTimer = null;
+  }
+}
+
+function startBusyPoll(intervalMs = 1500) {
+  stopBusyPoll();
+  state.busyPollTimer = setTimeout(async () => {
+    state.busyPollTimer = null;
+    if (!state.busy || state.streamAbort) return;
+    try {
+      const res = await fetch("/api/status", { cache: "no-store" });
+      if (res.ok) {
+        const st = await res.json();
+        if (state.status) state.status.busy = Boolean(st.busy);
+        if (!st.busy) {
+          const curMsg = $("rail-message")?.textContent || "";
+          if (curMsg.includes("already running") || curMsg.startsWith("Stopping")) {
+            setRailMessage("");
+          }
+          updateHardwarePill(false);
+          return;
+        }
+      }
+    } catch (_) {}
+    if (state.busy && !state.streamAbort) {
+      startBusyPoll(Math.min(intervalMs, 1500));
+    }
+  }, intervalMs);
 }
 
 function updateHardwarePill(busy = false) {
   state.busy = Boolean(busy);
+  if (!state.busy) {
+    stopBusyPoll();
+  } else if (!state.streamAbort) {
+    startBusyPoll(1500);
+  }
   const pill = $("hw-pill");
   const text = $("hw-pill-text");
-  if (!state.status) return;
-  pill.classList.toggle("is-live", Boolean(state.status.gpu_mode));
-  pill.classList.toggle("is-busy", state.busy);
+  if (state.status && pill && text) {
+    pill.classList.toggle("is-live", Boolean(state.status.gpu_mode));
+    pill.classList.toggle("is-busy", state.busy);
 
-  if (state.busy) {
-    const gpu = state.status.gpu_name ? state.status.gpu_name.replace("NVIDIA GeForce ", "") : "GPU";
-    text.textContent = `${gpu} | generating`;
-  } else if (state.status.gpu_mode) {
-    const gpu = state.status.gpu_name ? state.status.gpu_name.replace("NVIDIA GeForce ", "") : "CUDA GPU";
-    text.textContent = `${gpu} | live`;
-  } else {
-    text.textContent = "CPU | replay mode";
+    if (state.busy) {
+      const gpu = state.status.gpu_name ? state.status.gpu_name.replace("NVIDIA GeForce ", "") : "GPU";
+      text.textContent = `${gpu} | generating`;
+    } else if (state.status.gpu_mode) {
+      const gpu = state.status.gpu_name ? state.status.gpu_name.replace("NVIDIA GeForce ", "") : "CUDA GPU";
+      text.textContent = `${gpu} | live`;
+    } else {
+      text.textContent = "CPU | replay mode";
+    }
   }
 
   updateGenerateButton();
@@ -696,6 +936,7 @@ function reconstructPane(run, pane, upToIdx) {
   const { fixedSet, initialMap } = paneFixedData(run, pane);
   const tokens = new Array(L).fill(null);
   const lastUnmaskedText = new Array(L).fill(null);
+  const lastHistText = new Array(L).fill(null);
   const lastConf = new Array(L).fill(null);
   const wordChanges = new Uint16Array(L);
   const history = Array.from({ length: L }, () => []);
@@ -704,6 +945,7 @@ function reconstructPane(run, pane, upToIdx) {
     const piece = initialMap.get(pos) ?? "";
     tokens[pos] = piece;
     lastUnmaskedText[pos] = piece;
+    lastHistText[pos] = piece;
     history[pos].push({ step: 0, kind: "pinned", text: piece, conf: null });
   }
 
@@ -723,11 +965,14 @@ function reconstructPane(run, pane, upToIdx) {
     const isCurrent = fi === limit - 1;
     const confs = Array.isArray(pData.confs) ? pData.confs : null;
 
-    for (let ci = 0; ci < pData.changes.length; ci++) {
-      const [pos, piece] = pData.changes[ci];
+    const changes = Array.isArray(pData.changes) ? pData.changes : [];
+    const remasked = Array.isArray(pData.remasked) ? pData.remasked : [];
+    for (let ci = 0; ci < changes.length; ci++) {
+      const [pos, piece] = changes[ci];
       const rawConf = confs && ci < confs.length ? Number(confs[ci]) : NaN;
       const conf = Number.isFinite(rawConf) ? rawConf : null;
-      const prevHistText = history[pos].reduce((acc, ev) => (ev.text !== null ? ev.text : acc), null);
+      const prevHistText = lastHistText[pos];
+      lastHistText[pos] = piece;
       let kind;
       if (prevHistText === null) kind = "unmask";
       else if (prevHistText === piece) kind = "kept";
@@ -745,7 +990,7 @@ function reconstructPane(run, pane, upToIdx) {
       }
     }
 
-    for (const pos of pData.remasked) {
+    for (const pos of remasked) {
       history[pos].push({ step: frame.step, kind: "remask", text: null, conf: null });
       if (withinView) {
         tokens[pos] = null;
@@ -756,14 +1001,14 @@ function reconstructPane(run, pane, upToIdx) {
     }
 
     if (withinView) {
-      nfe = pData.nfe;
-      masked = pData.masked;
+      if (Number.isFinite(pData.nfe)) nfe = pData.nfe;
+      if (Number.isFinite(pData.masked)) masked = pData.masked;
     }
   }
 
   // Use exact token-id entropy from backend on final completed step when available.
-  const atFinal = !run.streaming && limit === run.frames.length && run.finalInfo?.[pane];
-  const entropy = atFinal ? run.finalInfo[pane].entropy : computeTextEntropy(tokens);
+  const finalEntropy = !run.streaming && limit === run.frames.length ? run.finalInfo?.[pane]?.entropy : null;
+  const entropy = Number.isFinite(finalEntropy) ? finalEntropy : computeTextEntropy(tokens);
 
   return {
     tokens,
@@ -851,13 +1096,17 @@ function renderPaneDom(pane, run, snap) {
     }
   }
 
-  const L = run.meta.length;
-  const maskedPct = ((snap.masked / L) * 100).toFixed(0);
+  const L = Math.max(1, run.meta.length);
+  const maskedCount = Number.isFinite(snap.masked) ? snap.masked : 0;
+  const maskedPct = ((maskedCount / L) * 100).toFixed(0);
+  const nfe = Number.isFinite(snap.nfe) ? snap.nfe : 0;
+  const remasks = Number.isFinite(snap.totalRemasks) ? snap.totalRemasks : 0;
+  const entropy = Number.isFinite(snap.entropy) ? snap.entropy : 0;
   $(`pane-${pane}-stats`).innerHTML =
-    `<span>NFE <b>${snap.nfe}</b></span>` +
+    `<span>NFE <b>${nfe}</b></span>` +
     `<span>Masked <b>${maskedPct}%</b></span>` +
-    `<span>Remasks <b>${snap.totalRemasks}</b></span>` +
-    `<span>Ent <b>${snap.entropy.toFixed(2)}</b></span>`;
+    `<span>Remasks <b>${remasks}</b></span>` +
+    `<span>Ent <b>${entropy.toFixed(2)}</b></span>`;
 }
 
 function collectRevisedTokens() {
@@ -917,7 +1166,14 @@ function renderInspector() {
   const sideName = target.pane === "left" ? "Left" : "Right";
   const curStep = state.viewIdx > 0 && run.frames[state.viewIdx - 1] ? run.frames[state.viewIdx - 1].step : 0;
 
-  let html = `<span class="insp-head">${sideName} | pos ${target.pos}</span>`;
+  const paradigm = paneParadigm(run.meta?.[target.pane]);
+  const paradigmChip =
+    paradigm === "ar"
+      ? '<span class="paradigm-badge is-ar" title="Autoregressive: left-to-right decoding, no remasking">AR</span>'
+      : paradigm === "diffusion"
+        ? '<span class="paradigm-badge is-diffusion" title="Diffusion: iterative unmasking with remasking">Diffusion</span>'
+        : "";
+  let html = `<span class="insp-head">${sideName} | pos ${target.pos}</span>${paradigmChip}`;
   if (!events.length) {
     html += `<span>masked throughout</span>`;
   } else {
@@ -955,10 +1211,11 @@ function renderViewAt(idx) {
 
   const curFrame = state.viewIdx > 0 ? run.frames[state.viewIdx - 1] : null;
   const totalT = run.meta.steps;
-  const stepNum = curFrame ? curFrame.step : 0;
-  const tVal = curFrame ? curFrame.t : 1.0;
+  const stepNum = curFrame && Number.isFinite(curFrame.step) ? curFrame.step : 0;
+  const tVal = curFrame && Number.isFinite(curFrame.t) ? curFrame.t : 1.0;
+  const isFinalFill = totalT > 0 && stepNum > totalT;
 
-  $("tele-step").textContent = `${stepNum} / ${totalT}`;
+  $("tele-step").textContent = isFinalFill ? `${totalT} / ${totalT} + fill` : `${stepNum} / ${totalT}`;
   $("tele-t").textContent = tVal.toFixed(3);
   $("tele-source").textContent = run.sourceLabel;
 
@@ -974,12 +1231,13 @@ function renderViewAt(idx) {
     state.lastReconstructed.right = null;
   }
 
-  const maskedPct = ((leftSnap.masked / Math.max(1, run.meta.length)) * 100).toFixed(0);
+  const leftMasked = Number.isFinite(leftSnap.masked) ? leftSnap.masked : 0;
+  const maskedPct = ((leftMasked / Math.max(1, run.meta.length)) * 100).toFixed(0);
   const slider = $("scrubber-range");
   slider.max = String(maxIdx);
   slider.value = String(state.viewIdx);
-  slider.setAttribute("aria-valuetext", `Step ${stepNum} of ${totalT}, ${maskedPct}% masked`);
-  $("scrubber-readout").textContent = `${stepNum} / ${totalT}`;
+  slider.setAttribute("aria-valuetext", `Step ${Math.min(stepNum, totalT)} of ${totalT}, ${maskedPct}% masked`);
+  $("scrubber-readout").textContent = isFinalFill ? `${totalT} / ${totalT}+` : `${stepNum} / ${totalT}`;
 
   renderDynamicsChart("dynamics-host", {
     run,
@@ -1101,8 +1359,7 @@ async function loadReplay(replayId, autoPlay = false) {
     syncRailFromMeta(data.meta);
     highlightActiveReplay(replayId);
 
-    $("pane-left-title").textContent = formatPaneTitle("Left", data.meta.left, data.meta);
-    $("pane-right-title").textContent = formatPaneTitle("Right", data.meta.right, data.meta);
+    updatePaneHeaders(data.meta);
 
     state.run = {
       sourceLabel: `Replay: ${data.title}`,
@@ -1133,24 +1390,49 @@ async function loadReplay(replayId, autoPlay = false) {
   }
 }
 
-function readPaneConfig(side, modelName = null) {
-  const sampler = $(`${side}-sampler`).value;
+function collectPaneConfig(side, modelName = null) {
+  const sel = $(`${side}-sampler`);
+  const selVal = sel?.value ?? "";
+  const modelId = modelName || getEffectiveModelId(side);
+  const isAr = isArModel(modelId) || selVal === "ar";
+  const readClamped = (id, fallback, min, max) => {
+    const el = $(id);
+    const raw = el ? el.value.trim() : "";
+    const n = raw === "" ? NaN : Number(raw);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.min(max, Math.max(min, n));
+  };
+
+  const sampler = isAr ? "ar" : selVal;
+  const defaultEta = DEFAULT_ETA[sampler] ?? 0;
+  const eta = isAr || !ETA_SAMPLERS.has(sampler) ? 0 : readClamped(`${side}-eta`, defaultEta, 0, 1);
+
   const pane = {
     sampler,
-    eta: Number($(`${side}-eta`).value),
-    nucleus_p: Number($(`${side}-p`).value),
+    eta,
+    nucleus_p: readClamped(`${side}-p`, 0.9, 0.01, 1.0),
     precision: $(`${side}-precision`).value,
   };
   if (modelName) pane.model = modelName;
-  if (SCHED_SAMPLERS.has(sampler)) {
-    pane.t_on = Number($(`${side}-t-on`).value);
-    pane.t_off = Number($(`${side}-t-off`).value);
-    pane.alpha_on = Number($(`${side}-alpha-on`).value);
-  }
-  if (sampler === "remdm-repredict") {
-    pane.repredict_every = Number($(`${side}-repredict-every`).value);
-    pane.repredict_frac = Number($(`${side}-repredict-frac`).value);
-    pane.repredict_temp = Number($(`${side}-repredict-temp`).value);
+
+  // AR decodes left-to-right: diffusion schedule and repredict knobs do not apply.
+  if (!isAr) {
+    if (SCHED_SAMPLERS.has(sampler)) {
+      let tOff = readClamped(`${side}-t-off`, 0.05, 0.001, 0.94);
+      let tOn = readClamped(`${side}-t-on`, 0.55, 0.02, 0.99);
+      if (tOff >= tOn) {
+        tOff = 0.05;
+        tOn = 0.55;
+      }
+      pane.t_on = tOn;
+      pane.t_off = tOff;
+      pane.alpha_on = readClamped(`${side}-alpha-on`, 0.9, 0.1, 0.99);
+    }
+    if (sampler === "remdm-repredict") {
+      pane.repredict_every = Math.round(readClamped(`${side}-repredict-every`, 16, 1, 1024));
+      pane.repredict_frac = readClamped(`${side}-repredict-frac`, 0.05, 0.01, 1.0);
+      pane.repredict_temp = readClamped(`${side}-repredict-temp`, 1.0, 0.05, 5.0);
+    }
   }
   return pane;
 }
@@ -1159,18 +1441,22 @@ function buildRequestBody() {
   const mode = state.mode;
   const leftModel = $("ctrl-model").value;
   const rightModel = mode === "compare" ? $("right-model").value : "";
+  const rawSteps = Number($("ctrl-steps").value);
+  const steps = Number.isFinite(rawSteps) ? Math.min(1024, Math.max(32, Math.round(rawSteps))) : 256;
+  const rawSeed = Number($("ctrl-seed").value);
+  const seed = Number.isFinite(rawSeed) ? Math.max(0, Math.round(rawSeed)) : 42;
   const body = {
     mode,
     model: leftModel,
-    length: Number($("ctrl-length").value),
-    steps: Number($("ctrl-steps").value),
-    seed: Number($("ctrl-seed").value),
+    length: Number($("ctrl-length").value) || 256,
+    steps,
+    seed,
     start_text: $("ctrl-start").value,
     end_text: $("ctrl-end").value,
-    left: readPaneConfig("left", leftModel),
+    left: collectPaneConfig("left", leftModel),
   };
   if (mode === "compare") {
-    body.right = readPaneConfig("right", rightModel || leftModel);
+    body.right = collectPaneConfig("right", rightModel || leftModel);
   }
   return body;
 }
@@ -1181,13 +1467,45 @@ function formatRunModelTag(meta) {
   return r && r !== l ? `${l} vs ${r}` : l;
 }
 
+const STREAM_IDLE_MS = 45000;
+
+function readChunkWithTimeout(reader, abortCtrl, ms = STREAM_IDLE_MS) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err = new Error("Stream stalled (no data received from server).");
+      err.name = "StreamTimeoutError";
+      try {
+        reader.cancel().catch(() => {});
+      } catch (_) {}
+      try {
+        abortCtrl.abort();
+      } catch (_) {}
+      reject(err);
+    }, ms);
+    reader.read().then(
+      (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function startLiveGeneration() {
+  if (state.streamAbort) return;
   stopPlayback();
+  stopBusyPoll();
   setRailMessage("");
   highlightActiveReplay(null);
 
   const body = buildRequestBody();
-  state.streamAbort = new AbortController();
+  const abortCtrl = new AbortController();
+  state.streamAbort = abortCtrl;
+  state.stopping = false;
   state.followLive = true;
   state.pinnedToken = null;
   state.hoveredToken = null;
@@ -1195,12 +1513,17 @@ async function startLiveGeneration() {
   state.lowestConfCursor = -1;
   updateHardwarePill(true);
 
+  let serverStillBusy = false;
+  let forceAborted = false;
+  let gotDone = false;
+  let gotError = false;
+
   try {
     const res = await fetch("/api/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-      signal: state.streamAbort.signal,
+      signal: abortCtrl.signal,
     });
 
     if (!res.ok) {
@@ -1210,8 +1533,14 @@ async function startLiveGeneration() {
         if (j.detail) detail = j.detail;
       } catch (_) {}
       setRailMessage(detail);
-      updateHardwarePill(false);
+      if (res.status === 409) {
+        serverStillBusy = true;
+      }
       return;
+    }
+
+    if (!res.body) {
+      throw new Error("Server returned an empty stream body.");
     }
 
     const reader = res.body.getReader();
@@ -1220,7 +1549,7 @@ async function startLiveGeneration() {
     let lastRenderTs = 0;
 
     while (true) {
-      const { value, done } = await reader.read();
+      const { value, done } = await readChunkWithTimeout(reader, abortCtrl, STREAM_IDLE_MS);
       if (done) break;
       buffer += decoder.decode(value, { stream: true }).replaceAll("\r\n", "\n");
 
@@ -1235,12 +1564,16 @@ async function startLiveGeneration() {
           else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
         }
         if (!dataStr) continue;
-        const payload = JSON.parse(dataStr);
+        let payload;
+        try {
+          payload = JSON.parse(dataStr);
+        } catch (_) {
+          continue;
+        }
 
         if (evName === "init") {
-          setMode(payload.meta.mode);
-          $("pane-left-title").textContent = formatPaneTitle("Left", payload.meta.left, payload.meta);
-          $("pane-right-title").textContent = formatPaneTitle("Right", payload.meta.right, payload.meta);
+          setMode(payload.meta.mode, { skipBudgetCheck: true });
+          updatePaneHeaders(payload.meta);
           state.run = {
             sourceLabel: `Live GPU (${formatRunModelTag(payload.meta)})`,
             replayId: null,
@@ -1259,7 +1592,12 @@ async function startLiveGeneration() {
           }
           renderViewAt(0);
         } else if (evName === "progress" && state.run) {
-          if (payload.phase === "left") {
+          if (payload.phase === "loading") {
+            const sideTag = payload.side ? `${payload.side} ` : "";
+            const msg = `Loading ${sideTag}checkpoint (${payload.model})...`;
+            $("tele-source").textContent = msg;
+            setRailMessage(msg);
+          } else if (payload.phase === "left") {
             const msg = `Running left checkpoint (${payload.model}): ${payload.step} / ${payload.steps}`;
             $("tele-source").textContent = msg;
             setRailMessage(msg);
@@ -1267,18 +1605,20 @@ async function startLiveGeneration() {
             setRailMessage("");
           }
         } else if (evName === "step" && state.run) {
-          if ($("rail-message").textContent.startsWith("Running left checkpoint")) {
+          const curMsg = $("rail-message").textContent;
+          if (curMsg.startsWith("Running left checkpoint") || curMsg.startsWith("Loading ")) {
             setRailMessage("");
           }
           state.run.frames.push(payload);
           const now = performance.now();
-          if (state.followLive && (now - lastRenderTs > 32 || payload.step === state.run.meta.steps)) {
+          if (state.followLive && (now - lastRenderTs > 32 || payload.step >= state.run.meta.steps)) {
             renderViewAt(state.run.frames.length);
             lastRenderTs = now;
           } else {
             $("scrubber-range").max = String(state.run.frames.length);
           }
         } else if (evName === "done" && state.run) {
+          gotDone = true;
           state.run.streaming = false;
           state.run.finalInfo = payload.final || null;
           const suffix = payload.cancelled ? " (stopped)" : ` (${payload.elapsed_s}s)`;
@@ -1286,25 +1626,84 @@ async function startLiveGeneration() {
           setRailMessage("");
           renderViewAt(state.followLive ? state.run.frames.length : state.viewIdx);
         } else if (evName === "error") {
+          gotError = true;
           setRailMessage(`GPU error: ${payload.message}`);
         }
       }
     }
+
+    if (!gotDone && !gotError && !state.stopping && state.run) {
+      forceAborted = true;
+      state.run.streaming = false;
+      state.run.sourceLabel = `Live GPU (${formatRunModelTag(state.run.meta)}) (interrupted)`;
+      setRailMessage("Stream ended unexpectedly before completion.");
+      renderViewAt(state.followLive ? state.run.frames.length : state.viewIdx);
+    }
   } catch (err) {
-    if (err.name !== "AbortError") {
+    if (err.name === "AbortError") {
+      if (!gotDone && !gotError) forceAborted = true;
+      if (state.stopping) {
+        if (state.run) {
+          state.run.streaming = false;
+          state.run.sourceLabel = `Live GPU (${formatRunModelTag(state.run.meta)}) (stopped)`;
+          renderViewAt(state.followLive ? state.run.frames.length : state.viewIdx);
+        }
+        setRailMessage("Generation stopped.");
+      }
+    } else {
+      if (err.name === "StreamTimeoutError" || (!gotDone && !gotError)) {
+        forceAborted = true;
+      }
       setRailMessage(err.message || "Stream interrupted.");
+      if (state.run) {
+        state.run.streaming = false;
+        renderViewAt(state.followLive ? state.run.frames.length : state.viewIdx);
+      }
     }
   } finally {
+    if (state.stopForceTimer) {
+      clearTimeout(state.stopForceTimer);
+      state.stopForceTimer = null;
+    }
     if (state.run) state.run.streaming = false;
     state.streamAbort = null;
-    updateHardwarePill(false);
+    state.stopping = false;
+    const stillBusy = serverStillBusy || forceAborted;
+    updateHardwarePill(stillBusy);
+    if (stillBusy) {
+      startBusyPoll(400);
+    }
+    scheduleBudgetCheck();
   }
 }
 
 async function stopLiveGeneration() {
+  setRailMessage("Stopping generation...");
+  if (state.streamAbort) {
+    const abortCtrl = state.streamAbort;
+    if (state.stopping) {
+      abortCtrl.abort();
+      return;
+    }
+    state.stopping = true;
+    if (state.stopForceTimer) clearTimeout(state.stopForceTimer);
+    state.stopForceTimer = setTimeout(() => {
+      if (state.streamAbort === abortCtrl) {
+        abortCtrl.abort();
+      }
+    }, 1800);
+    try {
+      await fetch("/api/stop", { method: "POST" });
+    } catch (_) {
+      abortCtrl.abort();
+    }
+    return;
+  }
+
   try {
     await fetch("/api/stop", { method: "POST" });
   } catch (_) {}
+  startBusyPoll(400);
 }
 
 /* ============================================================
@@ -1395,24 +1794,34 @@ function bindControls() {
   });
 
   $("ctrl-model").addEventListener("change", () => {
+    syncPaneParadigm("left");
+    syncPaneParadigm("right");
     syncModelLengths();
     updateModelMeta();
+    syncArSuffixNotice();
     scheduleBudgetCheck();
   });
   $("right-model")?.addEventListener("change", () => {
+    syncPaneParadigm("left");
+    syncPaneParadigm("right");
     syncModelLengths();
     updateModelMeta();
+    syncArSuffixNotice();
     scheduleBudgetCheck();
   });
   $("ctrl-length").addEventListener("change", () => scheduleBudgetCheck());
   $("ctrl-start").addEventListener("input", () => scheduleBudgetCheck());
-  $("ctrl-end").addEventListener("input", () => scheduleBudgetCheck());
+  $("ctrl-end").addEventListener("input", () => {
+    syncArSuffixNotice();
+    scheduleBudgetCheck();
+  });
 
   $("left-sampler").addEventListener("change", () => syncEtaControl("left"));
   $("right-sampler").addEventListener("change", () => syncEtaControl("right"));
   $("btn-clear-prompts").addEventListener("click", () => {
     $("ctrl-start").value = "";
     $("ctrl-end").value = "";
+    syncArSuffixNotice();
     scheduleBudgetCheck();
   });
 

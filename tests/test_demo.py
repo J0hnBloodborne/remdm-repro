@@ -3,6 +3,8 @@ import csv
 import json
 import math
 import sys
+import threading
+import types
 from pathlib import Path
 
 import pytest
@@ -1024,7 +1026,7 @@ def test_schedule_knob_validation(tmp_path):
         "alpha_on": 0.85,
     }
     clean, cfg = demo._validate_pane(pane, "left", 64, 256)
-    assert clean == pane
+    assert clean == {**pane, "paradigm": "diffusion"}
     assert cfg == SamplerConfig(
         sampler="remdm-rescale",
         steps=64,
@@ -1442,4 +1444,801 @@ def test_favicon_and_tuning_snapshot_sanitization(tmp_path):
     for forbidden in ("resolved_path", "path", "cwd", "checkpoint_path"):
         assert forbidden not in meta
     assert "C:" not in str(meta.get("source", "")) and "\\" not in str(meta.get("source", ""))
+
+class _ToyRawTokenizer:
+    """Minimal whitespace tokenizer compatible with TokenizerAdapter (gpt2 kind)."""
+
+    def __init__(self):
+        words = ["Once", "upon", "a", "time", "The", "end", "story", "fox"]
+        self._vocab = {w: i + 1 for i, w in enumerate(words)}
+        self._inv = {v: k for k, v in self._vocab.items()}
+        self.eos_token_id = 10
+
+    def encode(self, text, add_special_tokens=False):
+        return [self._vocab[w] for w in str(text).split() if w in self._vocab]
+
+    def decode(self, ids, skip_special_tokens=False):
+        return " ".join(self._inv.get(int(i), "?") for i in ids)
+
+
+class ToyCausalLM(torch.nn.Module):
+    """Tiny mock HF-style causal LM exposing logits + KV cache."""
+
+    def __init__(self, vocab=11, dim=8, seed=3):
+        super().__init__()
+        gen = torch.Generator().manual_seed(seed)
+        self.vocab = vocab
+        self.embed = torch.nn.Parameter(torch.randn(vocab, dim, generator=gen) * 0.7)
+        self.proj = torch.nn.Parameter(torch.randn(dim, vocab, generator=gen) * 0.7)
+        self.calls = 0
+
+    def forward(self, input_ids, past_key_values=None, use_cache=True):
+        self.calls += 1
+        ids = input_ids.reshape(1, -1)
+        embs = torch.nn.functional.embedding(ids, self.embed)
+        if past_key_values is not None:
+            embs = torch.cat([past_key_values[0], embs], dim=1)
+        lengths = torch.arange(
+            1, embs.shape[1] + 1, device=embs.device, dtype=embs.dtype
+        ).view(1, -1, 1)
+        ctx = torch.cumsum(embs, dim=1) / lengths
+        logits = ctx @ self.proj
+        new_past = (embs,) if use_cache else None
+        return types.SimpleNamespace(logits=logits, past_key_values=new_past)
+
+
+class FallbackCausalLM(torch.nn.Module):
+    """DiT(causal=True)-like module without KV cache: forward(x, sigma) -> logits."""
+
+    def __init__(self, toy: ToyCausalLM):
+        super().__init__()
+        self.toy = toy
+
+    def forward(self, x, sigma=None):
+        return self.toy(x).logits
+
+
+def test_iter_sample_ar_determinism_and_schema():
+    cfg = SamplerConfig("ar", 24, length=16, nucleus_p=0.9, precision="fp64")
+    model_a = ToyCausalLM(vocab=11, seed=3)
+    model_b = ToyCausalLM(vocab=11, seed=3)
+    model_c = ToyCausalLM(vocab=11, seed=3)
+    ev_a = list(
+        demo.iter_sample_ar(
+            model_a, cfg, torch.Generator("cpu").manual_seed(11), device="cpu", bos_id=10
+        )
+    )
+    ev_b = list(
+        demo.iter_sample_ar(
+            model_b, cfg, torch.Generator("cpu").manual_seed(11), device="cpu", bos_id=10
+        )
+    )
+    ev_c = list(
+        demo.iter_sample_ar(
+            model_c, cfg, torch.Generator("cpu").manual_seed(12), device="cpu", bos_id=10
+        )
+    )
+    assert len(ev_a) == cfg.steps
+    assert [e["x"].tolist() for e in ev_a] == [e["x"].tolist() for e in ev_b]
+    assert [e["unmasked_conf"] for e in ev_a] == [e["unmasked_conf"] for e in ev_b]
+    assert ev_a[-1]["x"].tolist() != ev_c[-1]["x"].tolist()
+
+    state = [-1] * cfg.length
+    for ev in ev_a:
+        assert set(ev) == {
+            "step",
+            "t",
+            "x",
+            "unmasked",
+            "unmasked_conf",
+            "remasked",
+            "nfe",
+            "masked",
+        }
+        assert ev["remasked"] == []
+        assert len(ev["unmasked_conf"]) == len(ev["unmasked"])
+        for conf in ev["unmasked_conf"]:
+            assert isinstance(conf, float)
+            assert math.isfinite(conf)
+            assert 0.0 <= conf <= 1.0
+        for pos, tok in ev["unmasked"]:
+            state[pos] = tok
+        assert state == ev["x"].tolist()
+        assert ev["masked"] == state.count(-1)
+    assert ev_a[-1]["masked"] == 0
+    assert all(tok >= 0 for tok in state)
+    assert ev_a[-1]["nfe"] == cfg.length
+    assert model_a.calls == ev_a[-1]["nfe"]
+    assert ev_a[-1]["t"] == 0.0
+
+
+def test_iter_sample_ar_pins_prefix_and_ignores_suffix():
+    cfg = SamplerConfig("ar", 16, length=20, precision="fp64")
+    model = ToyCausalLM(vocab=11, seed=5)
+    init_ids = torch.full((20,), -1, dtype=torch.long)
+    fixed_mask = torch.zeros(20, dtype=torch.bool)
+    prefix = [1, 2, 3]
+    for i, tid in enumerate(prefix):
+        init_ids[i] = tid
+        fixed_mask[i] = True
+    # A pinned suffix position is ignored by AR.
+    init_ids[19] = 8
+    fixed_mask[19] = True
+    events = list(
+        demo.iter_sample_ar(
+            model,
+            cfg,
+            torch.Generator("cpu").manual_seed(4),
+            device="cpu",
+            bos_id=10,
+            fixed=(init_ids, fixed_mask),
+        )
+    )
+    assert len(events) == cfg.steps
+    state = [-1] * 20
+    state[:3] = prefix
+    total_gen = 0
+    seen_positions = set()
+    for ev in events:
+        row = ev["x"].tolist()
+        assert row[:3] == prefix
+        for pos, tok in ev["unmasked"]:
+            assert pos >= 3
+            state[pos] = tok
+            seen_positions.add(pos)
+        total_gen += len(ev["unmasked"])
+        assert state == row
+        assert ev["masked"] == 17 - total_gen
+    assert events[-1]["masked"] == 0
+    assert events[-1]["nfe"] == 17
+    assert 19 in seen_positions
+    assert all(tok >= 0 for tok in state)
+
+
+@pytest.mark.parametrize("precision", ["fp64", "fp32", "bf16-official"])
+@pytest.mark.parametrize("nucleus_p", [0.9, 1.0])
+def test_iter_sample_ar_precision_and_nucleus(precision, nucleus_p):
+    cfg = SamplerConfig(
+        "ar", 16, length=12, nucleus_p=nucleus_p, precision=precision
+    )
+    model = ToyCausalLM(vocab=11, seed=9)
+    events = list(
+        demo.iter_sample_ar(
+            model, cfg, torch.Generator("cpu").manual_seed(3), device="cpu", bos_id=10
+        )
+    )
+    assert len(events) == cfg.steps
+    assert events[-1]["masked"] == 0
+    assert bool((events[-1]["x"] >= 0).all())
+    for ev in events:
+        for conf in ev["unmasked_conf"]:
+            assert math.isfinite(conf)
+            assert 0.0 <= conf <= 1.0
+
+
+def test_iter_sample_ar_cancel_and_no_cache_fallback():
+    cfg = SamplerConfig("ar", 32, length=16, precision="fp64")
+    cancel = threading.Event()
+    cancel.set()
+    model = ToyCausalLM(vocab=11, seed=2)
+    events = list(
+        demo.iter_sample_ar(
+            model,
+            cfg,
+            torch.Generator("cpu").manual_seed(1),
+            device="cpu",
+            bos_id=10,
+            cancel_event=cancel,
+        )
+    )
+    assert len(events) < cfg.steps
+    assert events[-1]["masked"] > 0
+    assert bool((events[-1]["x"] < 0).any())
+
+    cancel2 = threading.Event()
+    model2 = ToyCausalLM(vocab=11, seed=2)
+    gen = demo.iter_sample_ar(
+        model2,
+        cfg,
+        torch.Generator("cpu").manual_seed(1),
+        device="cpu",
+        bos_id=10,
+        cancel_event=cancel2,
+    )
+    collected = []
+    for idx, ev in enumerate(gen):
+        collected.append(ev)
+        if idx == 2:
+            cancel2.set()
+    assert len(collected) < cfg.steps
+    assert collected[-1]["masked"] > 0
+
+    cfg2 = SamplerConfig("ar", 20, length=14, precision="fp64")
+    kv_model = ToyCausalLM(vocab=11, seed=6)
+    fb_model = FallbackCausalLM(ToyCausalLM(vocab=11, seed=6))
+    ev_kv = list(
+        demo.iter_sample_ar(
+            kv_model,
+            cfg2,
+            torch.Generator("cpu").manual_seed(8),
+            device="cpu",
+            bos_id=10,
+        )
+    )
+    ev_fb = list(
+        demo.iter_sample_ar(
+            fb_model,
+            cfg2,
+            torch.Generator("cpu").manual_seed(8),
+            device="cpu",
+            bos_id=10,
+        )
+    )
+    assert len(ev_kv) == len(ev_fb) == cfg2.steps
+    assert torch.equal(ev_kv[-1]["x"], ev_fb[-1]["x"])
+    assert [e["unmasked_conf"] for e in ev_kv] == [
+        e["unmasked_conf"] for e in ev_fb
+    ]
+    assert ev_fb[-1]["nfe"] == 14
+    assert ev_fb[-1]["masked"] == 0
+
+
+def test_ar_models_registry_and_extra_ar(tmp_path):
+    from fastapi.testclient import TestClient
+
+    ui_dir = _make_ui_fixture(tmp_path / "ui")
+    runs_dir = _make_runs_fixture(tmp_path / "runs")
+
+    mgr = demo.ModelManager(runs_dir=runs_dir, gpu_mode=False)
+    reg = mgr.registry()
+    gpt2 = reg["gpt2-ar"]
+    assert gpt2["label"] == "GPT-2 Small AR (124.4M)"
+    assert gpt2["short_label"] == "gpt2-ar"
+    assert gpt2["paradigm"] == "ar"
+    assert gpt2["kind"] == "hf-ar"
+    assert gpt2["repo_id"] == "openai-community/gpt2"
+    assert gpt2["params"] == "124.4M"
+    assert gpt2["vocab"] == 50257
+    assert gpt2["mask_id"] is None
+    assert gpt2["bos_id"] == 50256 and gpt2["eos_id"] == 50256
+    assert gpt2["lengths"] == [256, 512, 1024]
+    assert gpt2["default_length"] == 256
+    assert gpt2["default_steps"] == 256
+    assert gpt2["tokenizer"] == "gpt2"
+    assert gpt2["objective"] == "Autoregressive (GPT-2)"
+    assert gpt2["available"] is True
+    assert isinstance(gpt2["cached"], bool)
+
+    tsar = reg["ts-ar"]
+    assert tsar["label"] == "TinyStories-33M AR (33.4M)"
+    assert tsar["short_label"] == "ts-ar"
+    assert tsar["paradigm"] == "ar"
+    assert tsar["kind"] == "hf-ar"
+    assert tsar["repo_id"] == "roneneldan/TinyStories-33M"
+    assert tsar["params"] == "33.4M"
+    assert tsar["vocab"] == 50257
+    assert tsar["mask_id"] is None
+    assert tsar["bos_id"] == 50256 and tsar["eos_id"] == 50256
+    assert tsar["lengths"] == [256, 512]
+    assert tsar["objective"] == "Autoregressive (TinyStories)"
+    assert tsar["available"] is True
+    assert isinstance(tsar["cached"], bool)
+
+    assert reg["ts_cont"]["paradigm"] == "diffusion"
+    assert reg["mdlm-owt"]["paradigm"] == "diffusion"
+
+    ckpt = tmp_path / "checkpoints" / "myar.ckpt"
+    ckpt.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "state_dict": {
+                "backbone.vocab_embed.embedding.weight": torch.zeros(50, 8),
+                "backbone.sigma_map.mlp.0.weight": torch.zeros(16, 8),
+            },
+            "step": 2,
+            "args": {"objective": "ar-test"},
+        },
+        ckpt,
+    )
+    empty_ckpt = tmp_path / "checkpoints" / "empty_ar.ckpt"
+    torch.save({"state_dict": {}, "step": 1}, empty_ckpt)
+
+    mgr_extra = demo.ModelManager(
+        runs_dir=runs_dir,
+        gpu_mode=False,
+        extra_ar_models=[
+            f"localar={ckpt}",
+            str(empty_ckpt),
+            "myar=some-org/tiny-ar",
+            "plain-org/plain-ar",
+        ],
+    )
+    reg2 = mgr_extra.registry()
+    local = reg2["localar"]
+    assert local["kind"] == "ar-ckpt"
+    assert local["paradigm"] == "ar"
+    assert local["custom"] is True
+    assert local["path"] == str(ckpt)
+    assert local["vocab"] == 50
+    assert local["mask_id"] is None
+    assert local["tokenizer"] == "gpt2"
+    assert local["bos_id"] == 50256 and local["eos_id"] == 50256
+    assert local["lengths"] == [256, 512, 1024]
+    assert local["default_length"] == 256
+    assert local["available"] is True
+
+    empty = reg2["empty_ar"]
+    assert empty["kind"] == "ar-ckpt"
+    assert empty["vocab"] == 50257
+    assert empty["available"] is True
+
+    hf = reg2["myar"]
+    assert hf["kind"] == "hf-ar"
+    assert hf["paradigm"] == "ar"
+    assert hf["custom"] is True
+    assert hf["repo_id"] == "some-org/tiny-ar"
+    assert hf["tokenizer"] == "some-org/tiny-ar"
+    assert hf["lengths"] == [256, 512, 1024]
+    assert hf["default_length"] == 256
+    assert hf["bos_id"] == 50256 and hf["eos_id"] == 50256
+    assert isinstance(hf["cached"], bool)
+    assert hf["cached"] == mgr_extra._hf_ar_cached("some-org/tiny-ar")
+    assert hf["available"] is True
+    assert hf["objective"] == "Autoregressive (some-org/tiny-ar)"
+    assert reg2["plain-ar"]["repo_id"] == "plain-org/plain-ar"
+    assert mgr_extra._registry_signature() != mgr._registry_signature()
+
+    app = demo.create_app(
+        gpu_mode=False,
+        runs_dir=runs_dir,
+        ui_dir=ui_dir,
+        extra_ar_models=[f"localar={ckpt}", "myar=some-org/tiny-ar"],
+    )
+    status = TestClient(app).get("/api/status").json()
+    models = status["models"]
+    assert models["gpt2-ar"]["paradigm"] == "ar"
+    assert models["ts-ar"]["paradigm"] == "ar"
+    assert models["ts_cont"]["paradigm"] == "diffusion"
+    assert models["mdlm-owt"]["paradigm"] == "diffusion"
+    assert models["localar"]["kind"] == "ar-ckpt"
+    assert "path" not in models["localar"]
+    assert str(tmp_path) not in json.dumps(status)
+
+
+def test_api_tokenize_budget_ar_ignores_end_text(tmp_path):
+    from fastapi.testclient import TestClient
+
+    ui_dir = _make_ui_fixture(tmp_path / "ui")
+    runs_dir = _make_runs_fixture(tmp_path / "runs")
+    app = demo.create_app(gpu_mode=False, runs_dir=runs_dir, ui_dir=ui_dir)
+    mgr = app.state.mgr
+    mgr._tokenizers["gpt2-ar"] = demo.TokenizerAdapter(
+        "mdlm-owt", _ToyRawTokenizer(), eos_id=10
+    )
+    client = TestClient(app)
+    res = client.post(
+        "/api/tokenize_budget",
+        json={
+            "model": "gpt2-ar",
+            "length": 256,
+            "start_text": "Once upon",
+            "end_text": "The end",
+        },
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["model"] == "gpt2-ar"
+    assert data["start_tokens"] == 3
+    assert data["end_tokens"] == 0
+    assert data["ar_suffix_ignored"] is True
+    assert data["used"] == 3
+    assert data["ok"] is True
+    assert "ignores ending text" in data["message"].lower()
+
+    no_end = client.post(
+        "/api/tokenize_budget",
+        json={
+            "model": "gpt2-ar",
+            "length": 256,
+            "start_text": "Once upon",
+            "end_text": "",
+        },
+    ).json()
+    assert no_end["ar_suffix_ignored"] is False
+    assert no_end["end_tokens"] == 0
+
+
+def _install_cpu_ar_toy(monkeypatch, mgr, *, length=24, steps=32):
+    from tokenizers import Tokenizer
+
+    base = mgr.registry()
+    ts_entry = dict(base["ts_cont"])
+    toy_vocab = max(9, K + 1)
+    ts_entry.update(
+        {
+            "id": "ts_cont",
+            "label": "CPU toy diffusion",
+            "params": "9",
+            "paradigm": "diffusion",
+            "vocab": toy_vocab,
+            "mask_id": MASK_ID,
+            "bos_id": 0,
+            "eos_id": 0,
+            "lengths": [length],
+            "default_length": length,
+            "default_steps": steps,
+            "available": True,
+            "unavailable_reason": None,
+            "kind": "tinystories",
+            "tokenizer": "tinystories",
+            "custom": False,
+        }
+    )
+    ar_entry = dict(base["gpt2-ar"])
+    ar_entry.update(
+        {
+            "id": "gpt2-ar",
+            "label": "CPU toy AR",
+            "short_label": "gpt2-ar",
+            "params": "11",
+            "paradigm": "ar",
+            "kind": "hf-ar",
+            "vocab": 11,
+            "mask_id": None,
+            "bos_id": 10,
+            "eos_id": 10,
+            "lengths": [length],
+            "default_length": length,
+            "default_steps": steps,
+            "tokenizer": "gpt2",
+            "available": True,
+            "unavailable_reason": None,
+            "cached": True,
+            "custom": False,
+        }
+    )
+    diff_model = _TinyModel(vocab=toy_vocab, seed=7)
+    ar_model = ToyCausalLM(vocab=11, seed=7)
+    mgr.gpu_mode = True
+    mgr.device = "cpu"
+    monkeypatch.setattr(
+        mgr,
+        "registry",
+        lambda: {"ts_cont": dict(ts_entry), "gpt2-ar": dict(ar_entry)},
+    )
+    monkeypatch.setattr(
+        mgr,
+        "load_model",
+        lambda model_name, device=None: ar_model if model_name == "gpt2-ar" else diff_model,
+    )
+    mgr._tokenizers.clear()
+    mgr._tokenizers["gpt2-ar"] = demo.TokenizerAdapter(
+        "mdlm-owt", _ToyRawTokenizer(), eos_id=10
+    )
+    ts_raw_path = mgr.runs_dir / "data" / "tinystories_bpe8k.json"
+    mgr._tokenizers["ts_cont"] = demo.TokenizerAdapter(
+        "ts_cont", Tokenizer.from_file(str(ts_raw_path)), eos_id=0
+    )
+    return ar_model, diff_model
+
+
+def test_api_stream_single_ar(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    ui_dir = _make_ui_fixture(tmp_path / "ui")
+    runs_dir = _make_runs_fixture(tmp_path / "runs")
+    app = demo.create_app(gpu_mode=False, runs_dir=runs_dir, ui_dir=ui_dir)
+    mgr = app.state.mgr
+    _install_cpu_ar_toy(monkeypatch, mgr, length=24, steps=32)
+    client = TestClient(app)
+    payload = {
+        "mode": "single",
+        "model": "gpt2-ar",
+        "length": 24,
+        "steps": 32,
+        "seed": 5,
+        "start_text": "",
+        "end_text": "",
+        "left": {"sampler": "ar", "nucleus_p": 0.9, "precision": "fp64"},
+    }
+    resp = client.post("/api/stream", json=payload)
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+    events = _sse_events(resp.text)
+    names = [name for name, _ in events]
+    assert names[0] == "init"
+    assert names[-1] == "done"
+    assert "error" not in names
+    init_data = events[0][1]
+    assert init_data["meta"]["left"]["sampler"] == "ar"
+    assert init_data["meta"]["left"]["paradigm"] == "ar"
+    steps = [data for name, data in events if name == "step"]
+    assert len(steps) == 32
+    assert steps[0]["step"] == 1
+    assert steps[-1]["step"] == 32
+    total_changes = 0
+    for step in steps:
+        pane = step["panes"]["left"]
+        total_changes += len(pane["changes"])
+        for value in pane["confs"]:
+            assert math.isfinite(value)
+            assert 0.0 <= value <= 1.0
+    assert steps[-1]["panes"]["left"]["masked"] == 0
+    assert total_changes == 24
+    done_data = events[-1][1]
+    assert done_data["cancelled"] is False
+    assert done_data["final"]["left"]["nfe"] == 24
+    assert done_data["final"]["left"]["remasks"] == 0
+    assert not mgr.run_lock.locked()
+
+
+def test_api_stream_compare_diffusion_vs_ar(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    ui_dir = _make_ui_fixture(tmp_path / "ui")
+    runs_dir = _make_runs_fixture(tmp_path / "runs")
+    app = demo.create_app(gpu_mode=False, runs_dir=runs_dir, ui_dir=ui_dir)
+    mgr = app.state.mgr
+    _install_cpu_ar_toy(monkeypatch, mgr, length=24, steps=32)
+    client = TestClient(app)
+    payload = {
+        "mode": "compare",
+        "model": "ts_cont",
+        "length": 24,
+        "steps": 32,
+        "seed": 7,
+        "start_text": "Once upon",
+        "end_text": "The end",
+        "left": {"sampler": "mdlm", "eta": 0.0, "nucleus_p": 0.9, "precision": "fp64"},
+        "right": {
+            "sampler": "ar",
+            "nucleus_p": 0.9,
+            "precision": "fp64",
+            "model": "gpt2-ar",
+        },
+    }
+    resp = client.post("/api/stream", json=payload)
+    assert resp.status_code == 200
+    events = _sse_events(resp.text)
+    names = [name for name, _ in events]
+    assert names[0] == "init"
+    assert names[-1] == "done"
+    assert "error" not in names
+    init_data = events[0][1]
+    left_fixed = init_data["fixed_positions"]
+    right_fixed = init_data["right_fixed_positions"]
+    assert len(left_fixed) == len(right_fixed) + 2
+    assert right_fixed == left_fixed[: len(right_fixed)]
+    assert max(right_fixed) < 24 - 2
+    assert init_data["meta"]["right"]["ar_suffix_ignored"] is True
+    assert init_data["meta"]["ar_suffix_ignored"] is True
+    assert init_data["meta"]["left"].get("ar_suffix_ignored") is not True
+    step_events = [data for name, data in events if name == "step"]
+    assert len(step_events) == 32
+    assert step_events[-1]["panes"]["right"]["masked"] == 0
+    assert step_events[-1]["panes"]["left"]["masked"] == 0
+    for step in step_events:
+        for side in ("left", "right"):
+            pane = step["panes"][side]
+            for value in pane["confs"]:
+                assert math.isfinite(value)
+                assert 0.0 <= value <= 1.0
+    done_data = events[-1][1]
+    assert done_data["cancelled"] is False
+    assert done_data["final"]["right"]["remasks"] == 0
+    assert done_data["final"]["left"]["nfe"] > 0
+    assert done_data["final"]["right"]["nfe"] > 0
+    assert not mgr.run_lock.locked()
+
+
+def test_api_stream_ar_validation_errors(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    ui_dir = _make_ui_fixture(tmp_path / "ui")
+    runs_dir = _make_runs_fixture(tmp_path / "runs")
+    app = demo.create_app(gpu_mode=False, runs_dir=runs_dir, ui_dir=ui_dir)
+    mgr = app.state.mgr
+    _install_cpu_ar_toy(monkeypatch, mgr, length=24, steps=32)
+    client = TestClient(app)
+
+    diff_payload = {
+        "mode": "single",
+        "model": "ts_cont",
+        "length": 24,
+        "steps": 32,
+        "seed": 1,
+        "left": {"sampler": "ar", "nucleus_p": 0.9, "precision": "fp64"},
+    }
+    r_diff = client.post("/api/stream", json=diff_payload)
+    assert r_diff.status_code == 400
+    assert "text/event-stream" not in r_diff.headers.get("content-type", "")
+
+    ar_payload = {
+        "mode": "single",
+        "model": "gpt2-ar",
+        "length": 24,
+        "steps": 32,
+        "seed": 1,
+        "left": {"sampler": "bogus", "nucleus_p": 0.9, "precision": "fp64"},
+    }
+    r_ar = client.post("/api/stream", json=ar_payload)
+    assert r_ar.status_code == 400
+    assert "text/event-stream" not in r_ar.headers.get("content-type", "")
+
+    bad_nucleus = {
+        **ar_payload,
+        "left": {"sampler": "ar", "nucleus_p": 1.5, "precision": "fp64"},
+    }
+    assert client.post("/api/stream", json=bad_nucleus).status_code == 400
+
+    clean, cfg = demo._validate_pane({"sampler": "mdlm"}, "left", 32, 24, paradigm="ar")
+    assert clean["sampler"] == "ar"
+    assert clean["paradigm"] == "ar"
+    assert cfg.sampler == "ar"
+    clean_d, cfg_d = demo._validate_pane({"sampler": "mdlm"}, "left", 32, 24)
+    assert clean_d["paradigm"] == "diffusion"
+    assert cfg_d.sampler == "mdlm"
+    with pytest.raises(Exception):
+        demo._validate_pane({"sampler": "ar"}, "left", 32, 24, paradigm="diffusion")
+
+
+@pytest.mark.parametrize(
+    "right_cfg",
+    [
+        {"sampler": "mdlm", "eta": 0.0, "nucleus_p": 0.9, "precision": "fp64"},
+        {"sampler": "remdm-cap", "eta": 0.04, "nucleus_p": 0.9, "precision": "fp64"},
+        {
+            "sampler": "remdm-loop",
+            "eta": 0.02,
+            "t_on": 0.55,
+            "t_off": 0.05,
+            "alpha_on": 0.9,
+            "nucleus_p": 0.9,
+            "precision": "fp64",
+        },
+        {"sampler": "fb", "eta": 0.04, "nucleus_p": 0.9, "precision": "fp64"},
+        {"sampler": "remdm-conf", "eta": 0.04, "nucleus_p": 0.9, "precision": "fp64"},
+        {"sampler": "remdm-rescale", "eta": 0.04, "nucleus_p": 0.9, "precision": "fp64"},
+    ],
+)
+def test_api_stream_compare_all_right_samplers(tmp_path, monkeypatch, right_cfg):
+    """Switching the right-side sampler to any supported diffusion style must stream cleanly."""
+    from fastapi.testclient import TestClient
+
+    ui_dir = _make_ui_fixture(tmp_path / "ui")
+    runs_dir = _make_runs_fixture(tmp_path / "runs")
+    app = demo.create_app(gpu_mode=False, runs_dir=runs_dir, ui_dir=ui_dir)
+    mgr = app.state.mgr
+    _install_cpu_ar_toy(monkeypatch, mgr, length=24, steps=32)
+    client = TestClient(app)
+
+    payload = {
+        "mode": "compare",
+        "model": "ts_cont",
+        "length": 24,
+        "steps": 32,
+        "seed": 11,
+        "start_text": "Once upon",
+        "end_text": "",
+        "left": {"sampler": "mdlm", "eta": 0.0, "nucleus_p": 0.9, "precision": "fp64"},
+        "right": dict(right_cfg),
+    }
+    resp = client.post("/api/stream", json=payload)
+    assert resp.status_code == 200
+    events = _sse_events(resp.text)
+    names = [name for name, _ in events]
+    assert names[0] == "init"
+    assert names[-1] == "done"
+    assert "error" not in names
+
+    step_events = [data for name, data in events if name == "step"]
+    # Samplers with noise-removal (e.g., fb or remdm-conf) may emit step T+1.
+    assert len(step_events) in (32, 33)
+    assert step_events[-1]["panes"]["left"]["masked"] == 0
+    assert step_events[-1]["panes"]["right"]["masked"] == 0
+    for step in step_events:
+        for side in ("left", "right"):
+            pane = step["panes"][side]
+            for val in pane["confs"]:
+                assert math.isfinite(val)
+                assert 0.0 <= val <= 1.0
+    done = events[-1][1]
+    assert done["cancelled"] is False
+    assert math.isfinite(done["final"]["left"]["entropy"])
+    assert math.isfinite(done["final"]["right"]["entropy"])
+    assert not mgr.run_lock.locked()
+
+
+def test_api_stream_cancel_during_load_model_and_keepalive(tmp_path, monkeypatch):
+    """Slow load_model emits keepalives + loading progress; cancel during load exits cleanly."""
+    import time
+    from fastapi.testclient import TestClient
+
+    ui_dir = _make_ui_fixture(tmp_path / "ui")
+    runs_dir = _make_runs_fixture(tmp_path / "runs")
+    app = demo.create_app(gpu_mode=False, runs_dir=runs_dir, ui_dir=ui_dir)
+    mgr = app.state.mgr
+    _, diff_model = _install_cpu_ar_toy(monkeypatch, mgr, length=24, steps=32)
+    monkeypatch.setattr(demo, "_SSE_KEEPALIVE_S", 0.03)
+
+    def slow_cancel_load(model_name, device=None):
+        time.sleep(0.12)
+        mgr.cancel_event.set()
+        return diff_model
+
+    monkeypatch.setattr(mgr, "load_model", slow_cancel_load)
+    client = TestClient(app)
+    payload = {
+        "mode": "single",
+        "model": "ts_cont",
+        "length": 24,
+        "steps": 32,
+        "seed": 1,
+        "left": {"sampler": "mdlm", "eta": 0.0, "nucleus_p": 0.9, "precision": "fp64"},
+    }
+    resp = client.post("/api/stream", json=payload)
+    assert resp.status_code == 200
+    assert ": keepalive\n\n" in resp.text
+    events = _sse_events(resp.text)
+    names = [name for name, _ in events]
+    assert names[0] == "init"
+    assert "progress" in names
+    progress_events = [data for name, data in events if name == "progress"]
+    assert any(p.get("phase") == "loading" and p.get("model") == "ts_cont" for p in progress_events)
+    assert [data for name, data in events if name == "step"] == []
+    assert names[-1] == "done"
+    assert events[-1][1]["cancelled"] is True
+    assert not mgr.run_lock.locked()
+
+
+def test_api_stream_client_disconnect_releases_lock(tmp_path, monkeypatch):
+    """Closing the SSE stream early must cancel the worker and release run_lock."""
+    import time
+    from fastapi.testclient import TestClient
+
+    ui_dir = _make_ui_fixture(tmp_path / "ui")
+    runs_dir = _make_runs_fixture(tmp_path / "runs")
+    app = demo.create_app(gpu_mode=False, runs_dir=runs_dir, ui_dir=ui_dir)
+    mgr = app.state.mgr
+    _install_cpu_ar_toy(monkeypatch, mgr, length=24, steps=32)
+
+    real_iter = demo.iter_sample
+
+    def slow_iter(*args, **kwargs):
+        for ev in real_iter(*args, **kwargs):
+            time.sleep(0.02)
+            yield ev
+
+    monkeypatch.setattr(demo, "iter_sample", slow_iter)
+    client = TestClient(app)
+    payload = {
+        "mode": "single",
+        "model": "ts_cont",
+        "length": 24,
+        "steps": 32,
+        "seed": 3,
+        "left": {"sampler": "mdlm", "eta": 0.0, "nucleus_p": 0.9, "precision": "fp64"},
+    }
+    with client.stream("POST", "/api/stream", json=payload) as resp:
+        assert resp.status_code == 200
+        for line in resp.iter_lines():
+            if line.startswith("event: step"):
+                break
+
+    deadline = time.monotonic() + 3.0
+    while mgr.run_lock.locked() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not mgr.run_lock.locked()
+    assert mgr.cancel_event.is_set()
+
+    # A follow-up request must not hit 409 Conflict.
+    monkeypatch.setattr(demo, "iter_sample", real_iter)
+    resp2 = client.post("/api/stream", json=payload)
+    assert resp2.status_code == 200
+    events2 = _sse_events(resp2.text)
+    assert events2[-1][0] == "done"
+    assert events2[-1][1]["cancelled"] is False
+    assert not mgr.run_lock.locked()
+
+
 

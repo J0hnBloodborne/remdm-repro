@@ -176,7 +176,7 @@ def sample(model, cfg, batch_size, generator, device="cuda", mask_id=MASK_ID, tr
         masked = x == mask_id
         u = torch.rand((B, L), device=device, dtype=rdtype, generator=generator)
         if cfg.sampler == "remdm-conf":
-            eta = torch.softmax(conf, dim=-1)       # conf = -inf at masked positions
+            eta = torch.nan_to_num(torch.softmax(conf, dim=-1), nan=0.0)  # conf = -inf at masked positions
             eta = torch.where(masked, 0.0, eta)
             sig = eta * conf_sigma_max(t, dt)
             remask = ~masked & (u < sig)
@@ -250,7 +250,7 @@ def iter_sample(model, cfg, generator, device="cuda", mask_id=MASK_ID, fixed=Non
         masked = x == mask_id
         u = torch.rand((1, L), device=device, dtype=rdtype, generator=generator)
         if cfg.sampler == "remdm-conf":
-            eta = torch.softmax(conf, dim=-1)
+            eta = torch.nan_to_num(torch.softmax(conf, dim=-1), nan=0.0)
             eta = torch.where(masked, 0.0, eta)
             sig = eta * conf_sigma_max(t, dt)
             remask = ~masked & (u < sig)

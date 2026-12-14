@@ -902,7 +902,9 @@ export function renderDynamicsChart(container, opts = {}) {
   const L = Math.max(1, Number(run.meta.length || 1));
   const isCompare = run.meta.mode === "compare";
   const frames = run.frames || [];
-  const totalSlots = Math.max(1, frames.length);
+  const totalSlots = run.streaming
+    ? Math.max(1, Number(run.meta.steps || 0), frames.length)
+    : Math.max(1, frames.length);
   const fixedL = run.fixedSet ? run.fixedSet.size : 0;
   const fixedR = run.rightFixedSet ? run.rightFixedSet.size : fixedL;
 
@@ -953,7 +955,7 @@ export function renderDynamicsChart(container, opts = {}) {
 
   const sx = (idx) => m.left + (idx / totalSlots) * iw;
   const syMask = (pct) => m.top + ih - (Math.max(0, Math.min(100, pct)) / 100) * ih;
-  const maxRemask = Math.max(1, ...remaskBars);
+  const maxRemask = remaskBars.reduce((acc, v) => (v > acc ? v : acc), 1);
   const barMaxH = ih * 0.42;
 
   const svg = el("svg", {
@@ -1043,7 +1045,7 @@ export function renderDynamicsChart(container, opts = {}) {
       const rect = svg.getBoundingClientRect();
       const svgX = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * W;
       const frac = Math.max(0, Math.min(1, (svgX - m.left) / iw));
-      return Math.round(frac * frames.length);
+      return Math.min(frames.length, Math.round(frac * totalSlots));
     };
     hit.addEventListener("pointerdown", (ev) => {
       dragging = true;
