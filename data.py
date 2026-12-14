@@ -2,6 +2,7 @@
 
   python data.py owt          # OpenWebText validation blocks (Gate 1, MAUVE refs)
   python data.py tinystories  # 8k BPE tokenizer + 256-token training blocks
+  python data.py inspect      # print sample blocks, BPE tokens, and q_xt masking
 
 OpenWebText validation follows the official dataloader: the last 100,000
 documents of the train split, GPT-2 tokens with EOS after each document,
@@ -82,5 +83,73 @@ def prepare_tinystories():
         print(split, arr.shape, f"{arr.size / 1e6:.0f}M tokens")
 
 
+def inspect_data():
+    """Print representative dataset blocks, tokenization, and forward masking."""
+    import torch
+    from tokenizers import Tokenizer
+    from transformers import AutoTokenizer
+
+    from diffusion import EPS, q_xt
+    from model import MASK_ID as OWT_MASK
+
+    d = out_dir() / "data"
+    gen = torch.Generator().manual_seed(0)
+    t_demo = 0.5
+    move = torch.tensor([[(1 - EPS) * t_demo]])  # 1 - alpha_t
+
+    ts_train_p = d / f"tinystories_train_{TS_LEN}.npy"
+    ts_valid_p = d / f"tinystories_valid_{TS_LEN}.npy"
+    ts_tok_p = d / "tinystories_bpe8k.json"
+    if ts_valid_p.exists() and ts_tok_p.exists():
+        ts_tr = np.load(ts_train_p, mmap_mode="r") if ts_train_p.exists() else None
+        ts_va = np.load(ts_valid_p, mmap_mode="r")
+        tok = Tokenizer.from_file(str(ts_tok_p))
+        row = ts_va[0].astype(np.int64)
+        x0 = torch.from_numpy(row)[None]  # (1, 256)
+        xt = q_xt(x0, move, mask_id=1, generator=gen)
+        masked_n = int((xt == 1).sum().item())
+
+        print("=== TinyStories (8,192 BPE, L = 256, BOS/EOS = 0, [MASK] = 1) ===")
+        if ts_tr is not None:
+            print(f"train shape: {ts_tr.shape} ({ts_tr.size / 1e6:.1f}M tokens)")
+        print(f"valid shape: {ts_va.shape} ({ts_va.size / 1e6:.1f}M tokens)")
+        print(f"block[0] framing: pos[0]={row[0]} (<|endoftext|>), pos[-1]={row[-1]} (<|endoftext|>)")
+        print(f"first 20 ids:    {row[:20].tolist()}")
+        pieces = [tok.decode([int(i)], skip_special_tokens=False) for i in row[:20]]
+        print(f"first 20 tokens: {pieces}")
+        masked_view = [
+            "[MASK]" if int(i) == 1 else tok.decode([int(i)], skip_special_tokens=False)
+            for i in xt[0, :24].tolist()
+        ]
+        print(f"q_xt at t=0.5 (alpha_t={1 - float(move):.3f}): shape={tuple(xt.shape)}, masked={masked_n}/256")
+        print("masked preview: ", "".join(masked_view).replace("\n", "\\n"))
+        print()
+
+    owt_p = d / "owt_valid_1024.npy"
+    if owt_p.exists():
+        owt = np.load(owt_p, mmap_mode="r")
+        try:
+            gpt2 = AutoTokenizer.from_pretrained("gpt2", local_files_only=True)
+        except OSError:
+            gpt2 = AutoTokenizer.from_pretrained("gpt2")
+        row = owt[0].astype(np.int64)
+        x0 = torch.from_numpy(row)[None]  # (1, 1024)
+        xt = q_xt(x0, move, mask_id=OWT_MASK, generator=gen)
+        masked_n = int((xt == OWT_MASK).sum().item())
+
+        print("=== OpenWebText Validation (GPT-2 BPE 50,257 + [MASK] = 50,257, L = 1024) ===")
+        print(f"valid shape: {owt.shape} ({owt.size / 1e6:.1f}M tokens)")
+        print(f"block[0] framing: pos[0]={row[0]} (EOS), pos[-1]={row[-1]} (EOS)")
+        print(f"first 20 ids:    {row[:20].tolist()}")
+        pieces = [gpt2.decode([int(i)]) for i in row[:20]]
+        print(f"first 20 tokens: {pieces}")
+        masked_view = [
+            "[MASK]" if int(i) == OWT_MASK else gpt2.decode([int(i)])
+            for i in xt[0, :24].tolist()
+        ]
+        print(f"q_xt at t=0.5 (alpha_t={1 - float(move):.3f}): shape={tuple(xt.shape)}, masked={masked_n}/1024")
+        print("masked preview: ", "".join(masked_view).replace("\n", "\\n"))
+
+
 if __name__ == "__main__":
-    {"owt": prepare_owt, "tinystories": prepare_tinystories}[sys.argv[1]]()
+    {"owt": prepare_owt, "tinystories": prepare_tinystories, "inspect": inspect_data}[sys.argv[1]]()
