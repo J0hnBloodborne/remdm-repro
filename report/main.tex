@@ -1,0 +1,506 @@
+\documentclass[10pt]{article}
+
+\usepackage[vmargin=0.78in,hmargin=0.85in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{url}
+
+\definecolor{navy}{HTML}{1D4ED8}
+\definecolor{slate}{HTML}{475569}
+\definecolor{rulecol}{HTML}{0F172A}
+
+\setlength{\textfloatsep}{10pt plus 2pt minus 2pt}
+\setlength{\intextsep}{9pt plus 2pt minus 2pt}
+\setlength{\floatsep}{9pt plus 2pt minus 2pt}
+\renewcommand{\topfraction}{0.92}
+\renewcommand{\bottomfraction}{0.85}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\floatpagefraction}{0.82}
+
+\makeatletter
+\long\def\@makecaption#1#2{%
+  \vskip\abovecaptionskip
+  \sbox\@tempboxa{\small\textbf{#1:} #2}%
+  \ifdim \wd\@tempboxa >\hsize
+    {\small\textbf{#1:} #2\par}
+  \else
+    \global \@minipagefalse
+    \hb@xt@\hsize{\hfil\box\@tempboxa\hfil}%
+  \fi
+  \vskip\belowcaptionskip}
+\makeatother
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{corollary}{Corollary}
+\newtheorem{proposition}{Proposition}
+\newenvironment{proof}{\par\noindent\textit{Proof.}\ }{\hfill$\square$\par\medskip}
+
+\newcommand{\mask}{\texttt{[MASK]}}
+\newcommand{\Cat}{\operatorname{Cat}}
+\newcommand{\KL}{D_{\mathrm{KL}}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\evec}{\mathbf{e}}
+
+\title{}
+\date{}
+
+\begin{document}
+
+% NeurIPS-style clean title block
+\noindent\rule{\textwidth}{2.2pt}
+\vspace{0.35em}
+\begin{center}
+  {\LARGE\bfseries Reproducing and Auditing Remasking Discrete Diffusion Models:\\[0.25em]
+  \Large Precision Numerics, Matched-Entropy Scaling, and Self-Surprisal Guided Remasking\par}
+  \vspace{0.85em}
+  {\normalsize
+    \textbf{Ahmad Saeed Zaidi} (2023073) \qquad
+    \textbf{Muhammad Rohaan Mirza} (2023495)\par}
+  \vspace{0.3em}
+  {\small\color{slate}
+    Natural Language Processing Course Project Report \quad$\cdot$\quad
+    Instructor: Dr.\ Khurram Jadoon \quad$\cdot$\quad
+    December 2026\par}
+  \vspace{0.2em}
+  {\footnotesize\color{slate}
+    Target paper: Wang et al., \emph{Remasking Discrete Diffusion Models with Inference-Time Scaling} (NeurIPS 2025, arXiv:2503.00307)\par}
+\end{center}
+\vspace{0.15em}
+\noindent\rule{\textwidth}{0.8pt}
+\vspace{0.6em}
+
+\begin{abstract}
+\noindent
+Masked diffusion language models (MDLMs) generate tokens in parallel, but standard carry-over unmasking locks in early errors and stalls when given more sampling steps. Remasking Discrete Diffusion Models (ReMDM)~\cite{wang2025remdm} allow already unmasked tokens to be remasked with probability $\sigma_t$ while preserving the MDLM forward marginal, unlocking inference-time scaling without retraining. We present an independent from-scratch implementation and empirical audit of ReMDM across 113,400 OpenWebText samples (31 jobs, two seeds on \texttt{kuleshov-group/mdlm-owt}, 169.6M parameters), a 36.9M-parameter TinyStories training ablation, and a new self-surprisal remasking sampler. Our reproduction exposes a subtle precision artifact in the official codebase: its nucleus filter computes cumulative sums in \texttt{bfloat16} over a $(1, 1024, V)$ tensor, where the CUDA scan stalls at $0.78\text{--}0.85$ on flat early distributions and disables top-$p$ truncation. Reproducing the official \texttt{bf16} numerics matches Paper Table~1 within $0.012$~nats of entropy and $1.5$~Gen~PPL on MDLM and ReMDM, whereas exact \texttt{fp64} top-$p$ lowers entropy by $0.13\text{--}0.16$~nats and shifts the optimal $T=512$ remasking strength from $\eta=0.04$ to $\eta=0.02$. Controlling for sample entropy under exact \texttt{fp64} ($n=2{,}000$), ReMDM beats MDLM interpolated to identical entropy by $1.66\text{--}2.81\times$ in MAUVE across $T\in\{128,512,1024\}$ and still wins using 21\% fewer network evaluations ($T=512$, 508~NFE vs.\ MDLM $T=1024$, 647~NFE). Two-seed evaluation at $T=1024$ ($n=5{,}000$) confirms \texttt{ReMDM-loop} ($0.374\pm 0.009$) stays $7.5\times$ above MDLM ($0.050\pm 0.006$). Finally, a 500-block corruption diagnostic reveals that sparse 2\% re-prediction detects corrupted tokens at $0.993$ AUROC (vs.\ $0.925$ for ReMDM-conf and $0.789$ for raw unmasked logits); turning this signal into \texttt{remdm-repredict} reduces GPT-2 screening perplexity by $13.5\%\text{--}26.3\%$ on both OWT and all three TinyStories checkpoints at roughly 3\% NFE overhead.
+\end{abstract}
+
+\section{Introduction}
+
+Autoregressive (AR) language models factorize sequence likelihood strictly from left to right, forcing $L$ sequential forward passes for an $L$-token sequence and preventing bidirectional conditioning during generation. Masked Diffusion Language Models (MDLMs)~\cite{sahoo2024mdlm,shi2024md4} instead initialize a sequence of all \mask{} tokens and unmask multiple positions in parallel over $T$ reverse steps. Under the Substitution (SUBS) parameterization, an already unmasked token is carried over deterministically to the next step. Carry-over simplifies training to weighted masked cross-entropy, but it introduces a structural failure mode at inference time: tokens unmasked early under sparse context can never be revised, so adding more sampling steps yields diminishing or flat sample quality~\cite{wang2025remdm}.
+
+Remasking Discrete Diffusion Models (ReMDM)~\cite{wang2025remdm} fix this flaw at inference time without modifying the training weights. At each reverse step $t \to s$, every unmasked token may transition back to \mask{} with probability $\sigma_t$, while the unmasking probability for currently masked tokens rises by just enough to keep the marginal masked fraction fixed at $1-\alpha_s$. Because the forward marginal is preserved, any pretrained MDLM denoiser supports remasking directly.
+
+This report documents a complete reimplementation, mathematical verification, and empirical audit of ReMDM. Beyond reproducing Table~1 of Wang et al.~\cite{wang2025remdm}, we test whether ReMDM's gains survive strict controls on numerical precision, sample entropy, compute (NFE), and random seed variance, and we extend the diagnostic analysis into a working sampler. Our five main contributions are:
+
+\begin{enumerate}
+  \item \textbf{Complete derivation and faithful reimplementation.} We derive the ReMDM reverse posterior, prove marginal preservation and the exact $\sigma_t$ validity bound, and verify our lazy-caching PyTorch implementation against literal step-by-step official formulas via 60,000-sample chi-square tests and a 66-test suite.
+  \item \textbf{Table~1 reproduction and the \texttt{bf16} top-$p$ discovery.} We show that published Table~1 entropy and Gen~PPL depend on a \texttt{bfloat16} CUDA \texttt{cumsum} stall that switches off top-$p$ filtering on flat early distributions. Matching official \texttt{bf16} numerics reproduces MDLM and ReMDM Table~1 entries closely, while exact \texttt{fp64} top-$p$ lowers entropy and changes the optimal $\eta$. We also explain mathematically why the released forward-backward corrector saturates at roughly $1.0$ remask per token.
+  \item \textbf{Matched-entropy, matched-compute, and two-seed verification.} Sweeping MDLM nucleus $p\in\{0.80,0.85,0.90\}$ and ReMDM $\eta$ at $n=2{,}000$, we prove ReMDM improves both MAUVE ($1.66\text{--}2.81\times$) and Gen~PPL at identical entropy and lower NFE. Independent second-seed sampling ($n=5{,}000$) establishes sampling variance across L4 (\texttt{bf16}) and T4 (\texttt{fp16}) hardware.
+  \item \textbf{Corruption diagnostic and \texttt{remdm-repredict}.} Measuring three error-detection signals across 500 OWT blocks (511,000 tokens), we confirm why SUBS leaves raw unmasked logits weak ($0.789$ AUROC) and why sparse bidirectional re-prediction reaches $0.993$ AUROC. Operationalizing this signal as \texttt{remdm-repredict} achieves the lowest GPT-2 screening Gen~PPL on OWT ($T=128$) and across all three TinyStories objectives.
+  \item \textbf{From-scratch TinyStories ablation and interactive workbench.} We train three 36.9M-parameter DiTs for 45,000 steps (737M tokens) comparing continuous SUBS, discrete SUBS, and discrete no-carry-over D3PM, and package all models, live streaming, middle infilling, and result figures into a local web workbench (\texttt{demo.py}).
+\end{enumerate}
+
+\section{Background and Mathematical Derivation}
+
+Let $\mathcal{V}=\{0,\dots,V-1\}$ be a vocabulary with a distinguished absorbing mask token $m\notin\mathcal{V}$, and identify each token $x\in\mathcal{V}\cup\{m\}$ with its one-hot vector $\evec_x\in\mathbb{R}^{V+1}$. Because both MDLM and ReMDM corrupt positions independently conditioned on the clean sequence $x_0$, we present the transition algebra for a single token position and sum log-probabilities across sequence length $L$.
+
+\subsection{MDLM Forward Process, SUBS Parameterization, and Continuous-Time NELBO}
+
+An absorbing-state discrete diffusion process~\cite{austin2021d3pm,sahoo2024mdlm} maps a clean token $x_0\in\mathcal{V}$ to a noisy state $x_t$ at time $t\in[0,1]$ through the closed-form marginal
+\begin{equation}
+  q(x_t \mid x_0) = \Cat\!\big(x_t;\; \alpha_t \evec_{x_0} + (1 - \alpha_t)\evec_m\big),
+  \label{eq:forward}
+\end{equation}
+where $\alpha_t\in[0,1]$ is the survival probability that a token remains unmasked at time $t$ ($\alpha_0 = 1$, $\alpha_1 \approx 0$). Following the official MDLM codebase, we use the log-linear schedule $\alpha_t = 1 - (1-\epsilon)t$ with $\epsilon = 10^{-3}$ during training (and $\epsilon = 10^{-5}$ on the sampling grid) to prevent $\log 0$ and division by zero.
+
+For two times $0 \le s < t \le 1$ (so $\alpha_s > \alpha_t$), Bayes' rule gives the exact absorbing reverse posterior $q(x_s \mid x_t, x_0)$. If $x_t \neq m$, the absorbing constraint forces $x_s = x_t$ with probability $1$. If $x_t = m$, the token either remained masked from $s$ to $t$ or transitioned from $x_0$ to $m$ during $(s,t]$:
+\begin{equation}
+  q(x_s \mid x_t, x_0) =
+  \begin{cases}
+    \Cat(x_s;\; \evec_{x_t}), & x_t \neq m, \\[4pt]
+    \Cat\!\left(x_s;\; \dfrac{1-\alpha_s}{1-\alpha_t}\evec_m + \dfrac{\alpha_s - \alpha_t}{1-\alpha_t}\evec_{x_0}\right), & x_t = m.
+  \end{cases}
+  \label{eq:mdlm-posterior}
+\end{equation}
+To build the learned reverse kernel $p_\theta(x_s \mid x_t)$, MDLM replaces the unknown $x_0$ in Eq.~\eqref{eq:mdlm-posterior} with a Transformer denoiser distribution $x_\theta(x_t, t)\in\Delta^{V}$ constrained by two SUBS rules~\cite{sahoo2024mdlm}:
+\begin{enumerate}
+  \item \textbf{Zero masking mass:} $\langle x_\theta(x_t, t), \evec_m \rangle = 0$ (clean text never contains \mask{}).
+  \item \textbf{Carry-over unmasking:} if $x_t \neq m$, force $x_\theta(x_t, t) = \evec_{x_t}$.
+\end{enumerate}
+Because exact marginalization over all unmasking orders $p_\theta(x_0)=\sum_{x_{1:T}}p_\theta(x_{0:T})$ is intractable, training minimizes the Negative Evidence Lower Bound (NELBO). Under SUBS, unmasked positions have zero KL divergence, and at masked positions the \mask{} probability $(1-\alpha_s)/(1-\alpha_t)$ cancels identically between $q$ and $p_\theta$, yielding a step KL of $\frac{\alpha_s-\alpha_t}{1-\alpha_t}(-\log\langle x_\theta(x_t,t),\evec_{x_0}\rangle)$. Taking the continuous-time limit $T\to\infty$ ($dt=t-s\to 0$) eliminates the $t=0$ reconstruction term and collapses the bound to weighted masked cross-entropy:
+\begin{equation}
+  \mathcal{L}_{\mathrm{MDLM}} = \E_{t\sim\mathcal{U}[\epsilon,1],\, x_t\sim q(x_t\mid x_0)} \left[ \frac{-\alpha_t'}{1-\alpha_t} \sum_{i:\, x_t^i = m} -\log p_\theta(x_0^i \mid x_t) \right].
+  \label{eq:mdlm-nelbo}
+\end{equation}
+For the log-linear schedule $\alpha_t = 1-(1-\epsilon)t$, the weight simplifies to $-\alpha_t'/(1-\alpha_t) = 1/t$, upweighting rare low-noise masks near $t\to 0$ so every noise level contributes equally. Notice an immediate consequence of carry-over: unmasked positions never enter Eq.~\eqref{eq:mdlm-nelbo}, leaving the network's raw logits on visible tokens untrained. Dropping carry-over (discrete D3PM parameterization, $T>0$) adds an explicit $t=0$ reconstruction term $-\log p_\theta(x_0\mid x_0)$ to keep the NELBO valid.
+
+\subsection{Derivation of the ReMDM Reverse Process and Marginal-Preservation Proof}
+
+Carry-over in Eq.~\eqref{eq:mdlm-posterior} makes every unmasking decision irreversible. ReMDM~\cite{wang2025remdm} relaxes the $x_t\neq m$ branch by allowing an unmasked token to be remasked with probability $\sigma_t\in[0,1]$, and compensates on the $x_t=m$ branch by adjusting the unmask probability $p_{\mathrm{unmask}}(t,s)$:
+\begin{equation}
+  q_\sigma(x_s \mid x_t, x_0) =
+  \begin{cases}
+    \Cat\!\big(x_s;\; (1 - \sigma_t)\evec_{x_t} + \sigma_t \evec_m\big), & x_t \neq m, \\[6pt]
+    \Cat\!\left(x_s;\; \dfrac{\alpha_s - (1-\sigma_t)\alpha_t}{1-\alpha_t}\evec_{x_0} + \dfrac{1 - \alpha_s - \sigma_t\alpha_t}{1-\alpha_t}\evec_m\right), & x_t = m.
+  \end{cases}
+  \label{eq:remdm-posterior}
+\end{equation}
+Setting $\sigma_t = 0$ recovers Eq.~\eqref{eq:mdlm-posterior} identically. The key theoretical property of Eq.~\eqref{eq:remdm-posterior} is that it leaves the entire sequence of single-time marginals $q(x_s\mid x_0)$ unchanged.
+
+\begin{theorem}[Marginal Preservation and Validity Bound~\cite{wang2025remdm}]
+\label{thm:marginal}
+Let $q(x_t\mid x_0) = \alpha_t\evec_{x_0} + (1-\alpha_t)\evec_m$ with $0 \le \alpha_t < \alpha_s \le 1$, and let $q_\sigma(x_s\mid x_t, x_0)$ be defined by Eq.~\eqref{eq:remdm-posterior}. Then:
+\begin{enumerate}
+  \item $q_\sigma(x_s \mid x_t, x_0)$ is a valid probability distribution for both $x_t\neq m$ and $x_t=m$ if and only if
+  \begin{equation}
+    0 \;\le\; \sigma_t \;\le\; \sigma_{\max}(t,s) \;\triangleq\; \min\!\left(1,\; \frac{1-\alpha_s}{\alpha_t}\right)
+    \quad (\text{with } \sigma_{\max}=1 \text{ when } \alpha_t=0).
+    \label{eq:sigma-bound}
+  \end{equation}
+  \item For every $\sigma_t$ satisfying Eq.~\eqref{eq:sigma-bound}, marginalizing out $x_t$ recovers the exact MDLM marginal at time $s$:
+  \begin{equation}
+    q_\sigma(x_s \mid x_0) = \sum_{x_t\in\{x_0, m\}} q_\sigma(x_s \mid x_t, x_0)\,q(x_t \mid x_0) = \Cat\!\big(x_s;\; \alpha_s \evec_{x_0} + (1-\alpha_s)\evec_m\big).
+    \label{eq:marginal-preserved}
+  \end{equation}
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+\emph{Part 1 (Validity).} When $x_t\neq m$, the weights $1-\sigma_t$ and $\sigma_t$ sum to $1$ and are non-negative iff $0\le \sigma_t \le 1$. When $x_t = m$, the two weights sum to
+\[
+  \frac{\alpha_s - (1-\sigma_t)\alpha_t + 1 - \alpha_s - \sigma_t\alpha_t}{1-\alpha_t} = \frac{1-\alpha_t}{1-\alpha_t} = 1.
+\]
+Non-negativity of the $\evec_{x_0}$ coefficient requires $\alpha_s - (1-\sigma_t)\alpha_t \ge 0$, which always holds for $\sigma_t \ge 0$ because $\alpha_s > \alpha_t \ge (1-\sigma_t)\alpha_t$. Non-negativity of the $\evec_m$ coefficient requires $1 - \alpha_s - \sigma_t\alpha_t \ge 0$, i.e., $\sigma_t \le (1-\alpha_s)/\alpha_t$ whenever $\alpha_t > 0$. Combining with $\sigma_t \in [0,1]$ yields Eq.~\eqref{eq:sigma-bound}.
+
+\emph{Part 2 (Marginal preservation).} Because $q(x_t\mid x_0)$ has support only on $\{x_0, m\}$ with probabilities $\alpha_t$ and $1-\alpha_t$, we compute $q_\sigma(x_s = x_0 \mid x_0)$ directly by the law of total probability:
+\begin{align}
+  q_\sigma(x_s = x_0 \mid x_0)
+  &= q_\sigma(x_s = x_0 \mid x_t = x_0, x_0)\,q(x_t = x_0 \mid x_0) + q_\sigma(x_s = x_0 \mid x_t = m, x_0)\,q(x_t = m \mid x_0) \nonumber \\
+  &= (1 - \sigma_t)\alpha_t + \frac{\alpha_s - (1-\sigma_t)\alpha_t}{1-\alpha_t}\,(1 - \alpha_t) \nonumber \\
+  &= (1 - \sigma_t)\alpha_t + \alpha_s - (1 - \sigma_t)\alpha_t = \alpha_s.
+\end{align}
+Similarly, for the masked outcome $x_s = m$:
+\begin{align}
+  q_\sigma(x_s = m \mid x_0)
+  &= \sigma_t \alpha_t + \frac{1 - \alpha_s - \sigma_t\alpha_t}{1 - \alpha_t}\,(1 - \alpha_t) = \sigma_t \alpha_t + 1 - \alpha_s - \sigma_t\alpha_t = 1 - \alpha_s.
+\end{align}
+Hence $q_\sigma(x_s\mid x_0) = \alpha_s\evec_{x_0} + (1-\alpha_s)\evec_m = q(x_s\mid x_0)$ for every valid $\sigma_t$, regardless of the remasking schedule.
+\end{proof}
+
+\begin{corollary}[Rescaled Objective and Zero-Retraining Compatibility]
+Substituting the SUBS denoiser $x_\theta(x_t)$ for $x_0$ in Eq.~\eqref{eq:remdm-posterior} defines $p_\theta^\sigma(x_s\mid x_t)$. When $x_t\neq m$, $q_\sigma$ and $p_\theta^\sigma$ put identical probabilities $(1-\sigma_t,\sigma_t)$ on $(x_t, m)$, so their KL divergence is identically $0$. When $x_t = m$, both assign identical mass $(1-\alpha_s-\sigma_t\alpha_t)/(1-\alpha_t)$ to $m$, leaving
+\begin{equation}
+  \KL\!\big(q_\sigma(x_s\mid x_t, x_0)\,\|\,p_\theta^\sigma(x_s\mid x_t)\big)
+  = \mathbf{1}[x_t = m]\,\frac{\alpha_s - (1-\sigma_t)\alpha_t}{1-\alpha_t}\big(-\log p_\theta(x_0\mid x_t)\big).
+  \label{eq:remdm-kl}
+\end{equation}
+Because Eq.~\eqref{eq:remdm-kl} differs from the MDLM step loss only by a positive scalar weight and the training marginals $q(x_t\mid x_0)$ are identical by Theorem~\ref{thm:marginal}, the Bayes-optimal denoiser $x_\theta^*(x_t) = q(x_0\mid x_t)$ is unchanged and any pretrained MDLM checkpoint can run ReMDM with zero retraining.
+\end{corollary}
+
+\subsection{Remasking Schedules and Saturation of the Forward-Backward Corrector}
+
+Table~\ref{tab:schedules} summarizes the six standard schedules implemented in \texttt{samplers.py} alongside our proposed \texttt{remdm-repredict} sampler. In \texttt{remdm-loop}, sampling splits into three phases: Phase~1 ($t > t_{\mathrm{on}}=0.55$) runs pure MDLM down to unmasked fraction $\alpha_{\mathrm{on}}=0.9$; Phase~2 ($t_{\mathrm{off}} < t \le t_{\mathrm{on}}$, $t_{\mathrm{off}}=0.05$) holds $\alpha_t \equiv \alpha_{\mathrm{on}}$ constant while remasking at rate $\sigma_t = \eta$ and unmasking at rate $\eta\alpha_{\mathrm{on}}/(1-\alpha_{\mathrm{on}})$; Phase~3 ($t \le t_{\mathrm{off}}$) runs pure MDLM to completion.
+
+\begin{table}[tb]
+\centering
+\caption{Remasking schedules implemented in \texttt{samplers.py}. For all schedules except \texttt{remdm-loop}/\texttt{remdm-repredict} Phase~2, the unmask probability is $p_{\mathrm{unmask}} = (\alpha_s - (1-\sigma_t)\alpha_t)/(1-\alpha_t)$.}
+\label{tab:schedules}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Sampler & Remask probability $\sigma_t$ (at unmasked pos.) & Behavior / Total remasks as $T$ grows \\
+\midrule
+\texttt{mdlm} & $0$ & Absorbing carry-over; $0$ remasks. \\
+\texttt{fb} (Forward-Backward) & $(\alpha_s - \alpha_t)/\alpha_t$ & Fixed $\approx 1.0$ expected remask/token (Prop.~\ref{prop:fb}). \\
+\texttt{remdm-cap} & $\min(\eta,\; (1-\alpha_s)/\alpha_t)$ & Capped uniform remask; scales linearly with $T$. \\
+\texttt{remdm-rescale} & $\eta \cdot \sigma_{\max}(t,s)$ & Rescaled max budget; decays as $t\to 0$. \\
+\texttt{remdm-conf} & $\mathrm{softmax}(-p_{\mathrm{placed}})_i \cdot \sigma_{\max}(t,s)$ & Nearly uniform $1/L$ weights; very few remasks. \\
+\texttt{remdm-loop} & Phase 2: $\sigma_t = \eta$ at constant $\alpha_{\mathrm{on}}=0.9$ & Concentrated refinement loop; scales with $T$. \\
+\texttt{remdm-repredict} (ours) & Phase 2: $\mathrm{clip}(\eta N_{\mathrm{elig}}\,\mathrm{softmax}(s_i/\tau), 0, 1)$ & Targets high-surprisal tokens via sparse probes. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Examining the official \texttt{forward-backward} branch~\cite{campbell2022ctmc,wang2025remdm} yields a useful theoretical observation that directly explains our Table~1 discrepancy on \texttt{fb}:
+
+\begin{proposition}[Constant Remasking Budget of the Released FB Corrector]
+\label{prop:fb}
+Under the linear schedule $\alpha_{t_i} = 1 - t_i$ on a uniform grid $t_i = 1 - i/T$ ($i=1,\dots,T-1$) with remask rate $\sigma_{t_i} = (\alpha_{t_{i+1}} - \alpha_{t_i})/\alpha_{t_i} = (1/T)/\alpha_{t_i}$, the expected total number of remasks experienced by a token across an entire trajectory is
+\begin{equation}
+  \E[\text{remasks per token}] = \sum_{i=1}^{T-1} q(x_{t_i}\neq m)\,\sigma_{t_i} = \sum_{i=1}^{T-1} \alpha_{t_i}\cdot\frac{1/T}{\alpha_{t_i}} = 1 - \frac{1}{T} \;\xrightarrow{T\to\infty}\; 1.
+\end{equation}
+\end{proposition}
+Unlike \texttt{remdm-cap} ($2.42$ expected remasks/token already at $T=128, \eta=0.04$) or \texttt{remdm-loop} ($10.2$ at $T=1024, \eta=0.02$), the released FB formula performs a fixed $\approx 1.0$ remask per token regardless of $T$, so its quality must saturate once discretization error vanishes around $T=512\text{--}1024$.
+
+\section{Implementation, Verification, and Interactive Workbench}
+
+\subsection{Architecture, Lazy-Caching Sampler, and Evaluation Pipeline}
+
+\paragraph{Backbone (\texttt{model.py}).}
+We reimplemented the Diffusion Transformer (DiT)~\cite{peebles2023dit} with GPT-NeoX rotary embeddings (RoPE), float32 bias-free LayerNorm, and adaLN modulation, replacing \texttt{flash-attn} with PyTorch \texttt{scaled\_dot\_product\_attention} so the same code runs on Windows (RTX~3070/3060) and Turing GPUs (Kaggle T4). Parameter names match the official checkpoints with \texttt{strict=True}: \texttt{kuleshov-group/mdlm-owt} has 169,627,218 parameters ($12$ blocks, $d=768$, $12$ heads, $V=50{,}258$, zero time-conditioning); our TinyStories DiT has 36,943,616 parameters ($8$ blocks, $d=512$, $8$ heads, $V=8{,}192$, $L=256$). For the AR baseline (\texttt{ar.ckpt}), causal attention replaces adaLN and EMA shadow weights are copied into the backbone prior to sampling.
+
+\paragraph{Distributionally equivalent fast sampling (\texttt{samplers.py}).}
+Because $(p_{\mathrm{unmask}}, \sigma_t)$ do not depend on neural network logits (except through stored confidences), each step first draws which positions unmask or remask using \texttt{float64} uniforms, runs the Transformer only for sequences that have at least one position to unmask and whose tokens changed since the previous forward pass, and evaluates the output projection only at unmasking positions. Because SUBS forces one-hot output elsewhere, skipping unchanged passes does not alter the sampling distribution while cutting real wall-clock cost; we log the exact count of executed forward passes as NFE.
+
+\paragraph{Verification and Gate~1.}
+\texttt{tests/test\_samplers.py} compares every sampler against a literal port of the official full-vocabulary \texttt{\_ddpm\_caching\_update} on a 4-token context-dependent toy denoiser across $n=60{,}000$ trajectories; every sampler passes Pearson chi-square ($p > 10^{-4}$) and total variation ($\mathrm{TV} < 0.02$) checks, \texttt{remdm-cap} at $\eta=0$ matches \texttt{mdlm} identically, and masked fractions track $1-\alpha_t$ within $0.02$. Across the full repository, \texttt{pytest -q tests} passes all 66 tests (sampler distributions, atomic shard claiming, \texttt{remdm-repredict} invariants, checkpoint loading, and demo API endpoints).
+
+Before running large sampling sweeps, we validated our model port and evaluation pipeline (Gate~1): on 2,048 OpenWebText validation blocks, \texttt{eval\_ppl.py} measures a validation perplexity of \textbf{23.06} for \texttt{mdlm-owt} (published bound $\le 23.21$) and \textbf{17.33} for \texttt{ar.ckpt} (published $17.54$). Scoring 5,000 human OpenWebText validation blocks with \texttt{score.py} yields GPT-2 Large generative perplexity \textbf{14.66} and unigram entropy \textbf{5.438}, matching Paper Table~1's $14.8$ and $5.44$.
+
+\paragraph{Evaluation metrics (\texttt{score.py}).}
+Following official \texttt{main.py}, each 1,024-token sample is decoded via GPT-2, evaluated for unigram token entropy (nats), retokenized and scored for corpus-level generative perplexity under GPT-2 Large~\cite{radford2019gpt2}, and compared against $n$ held-out OpenWebText~\cite{gokaslan2019owt} validation blocks using MAUVE~\cite{pillutla2021mauve} (GPT-2 Large features, scaling factor $5$, averaged over 3 $k$-means seeds $25,26,27$). Because MAUVE varies sharply with sample count (for example, MDLM $T=128$ scores $0.189$ at $n=1{,}000$, $0.105$ at $n=2{,}000$, and $0.024$ at $n=5{,}000$), we compare MAUVE strictly within identical $n$.
+
+\subsection{Interactive Multi-Checkpoint Workbench (\texttt{demo.py})}
+
+To inspect token-level remasking trajectories and support live demonstration, we built a local offline FastAPI + vanilla ES-module workbench (\texttt{demo.py}, \texttt{demo\_ui/}) powered by a single-sequence streaming generator \texttt{iter\_sample()} (verified bit-exact against \texttt{sample(..., batch\_size=1)}). The workbench supports lockstep side-by-side comparison (same seed across samplers, precisions, or checkpoints), bidirectional prefix+suffix middle infilling, per-token confidence and edit-trail inspection, synchronized timeline scrubbing, a live sampling dynamics chart, and pre-recorded GPU replays plus an exported JSON snapshot for GPU-free playback.
+
+\section{Experiments and Analysis}
+
+\subsection{Table~1 Reproduction, the \texttt{bf16} Top-$p$ Stall, and Sampling Variance}
+
+\begin{table}[t]
+\centering
+\caption{Full Table~1 reproduction on OpenWebText at $n = 5{,}000$ ($L=1{,}024$). \emph{Paper}: Wang et al.~\cite{wang2025remdm} Table~1. \emph{Ours bf16}: exact official \texttt{bfloat16} top-$p$ numerics (\texttt{nucleus\_official\_bf16}). \emph{Ours fp64}: mathematically exact \texttt{float64} top-$p$ ($p=0.9$). Seed~1/2 reports mean $\pm$ half-range across Colab L4 (\texttt{bf16}) and Kaggle T4 (\texttt{fp16}).}
+\label{tab:table1}
+\scriptsize
+\setlength{\tabcolsep}{3.8pt}
+\begin{tabular}{@{}l rrr rrr rrr r@{}}
+\toprule
+& \multicolumn{3}{c}{Paper Table~1} & \multicolumn{3}{c}{Ours \texttt{bf16}-official} & \multicolumn{3}{c}{Ours \texttt{fp64}} & \multicolumn{1}{c}{Seed 1--2} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}\cmidrule(l){11-11}
+Method ($n = 5{,}000$) & MAUVE & PPL & Ent & MAUVE & PPL & Ent & MAUVE & PPL & Ent & MAUVE \\
+\midrule
+Data (human OWT) & 1.000 & 14.8 & 5.44 & -- & -- & -- & 1.000 & 14.7 & 5.438 & -- \\
+AR ($T=1024$) & 0.760 & 12.1 & 5.22 & -- & -- & -- & 0.700 & 12.0 & 5.206 & -- \\
+\midrule
+MDLM $T=128$ & 0.015 & 61.5 & 5.52 & 0.015 & 60.0 & 5.508 & 0.024 & 42.3 & 5.378 & -- \\
+FB $T=128$ & 0.064 & 42.8 & 5.44 & 0.033 & 46.5 & 5.448 & 0.061 & 32.7 & 5.302 & -- \\
+ReMDM-cap $T=128,\;\eta=0.04$ & 0.057 & 42.5 & 5.43 & 0.049 & 42.5 & 5.426 & 0.086 & 31.1 & 5.301 & -- \\
+\midrule
+MDLM $T=512$ & 0.031 & 53.0 & 5.48 & -- & -- & -- & 0.041 & 37.2 & 5.339 & -- \\
+FB $T=512$ & 0.100 & 37.1 & 5.38 & -- & -- & -- & 0.105 & 28.1 & 5.251 & -- \\
+ReMDM-cap $T=512,\;\eta=0.04$ & 0.350 & 21.1 & 5.21 & -- & -- & -- & 0.210 & 16.7 & 5.046 & -- \\
+\midrule
+MDLM $T=1024$ & 0.042 & 51.3 & 5.46 & 0.031 & 50.8 & 5.454 & 0.044 & 36.2 & 5.320 & $0.050\pm 0.006$ \\
+FB $T=1024$ & 0.133 & 33.8 & 5.35 & -- & -- & -- & 0.087 & 27.5 & 5.233 & $0.103\pm 0.016$ \\
+ReMDM-loop $T=1024,\;\eta=0.02$ & 0.403 & 28.6 & 5.38 & 0.362 & 28.8 & 5.374 & 0.383 & 21.8 & 5.245 & $0.374\pm 0.009$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_table1.pdf}
+  \caption{\textbf{Table~1 reproduction and precision audit ($n=5{,}000$).} (a)~MAUVE across Paper Table~1, our \texttt{bf16}-official runs, and our exact \texttt{fp64} runs with Seed~1--2 range whiskers at $T=1{,}024$. (b)~Entropy vs.\ Gen~PPL trajectory from \texttt{bf16}-official (squares, closely matching Paper hollow circles) to exact \texttt{fp64} (filled circles): fixing the \texttt{bf16} top-$p$ stall shifts every diffusion row down by $0.13\text{--}0.16$~nats and $7\text{--}18$~Gen~PPL.}
+  \label{fig:table1}
+\end{figure}
+
+\paragraph{Root cause of the \texttt{bf16} top-$p$ discrepancy.}
+Our first screening runs using exact \texttt{fp64} nucleus sampling~\cite{holtzman2020nucleus} produced consistently lower entropy ($5.378$ vs.\ $5.52$ on MDLM $T=128$) and lower Gen~PPL ($42.3$ vs.\ $61.5$) than Wang et al.~\cite{wang2025remdm}. Tracing the official codebase (\texttt{models/dit.py} and \texttt{diffusion.py}) isolated the exact cause: the official backbone returns \texttt{bfloat16} logits, and SUBS, \texttt{exp}, \texttt{sort}, \texttt{cumsum}, and the $p=0.9$ threshold all run in \texttt{bfloat16} on a $(1, 1024, 50258)$ tensor. PyTorch's 2D/3D CUDA scan kernel accumulates directly in \texttt{bfloat16} (7-bit mantissa), unlike its 1D scan kernel. On flat early-step distributions where probability mass is spread across thousands of tokens, small probabilities round to zero against the running sum, stalling the cumulative sum around $0.78\text{--}0.85$. Because the sum never reaches $0.9$, the mask retains the entire vocabulary and top-$p$ is effectively disabled at early steps.
+
+Implementing this exact 1,024-row \texttt{bf16} padded scan (\texttt{nucleus\_official\_bf16}) reconciles Table~1 (Table~\ref{tab:table1} and Figure~\ref{fig:table1}b). Across all four non-FB \texttt{bf16} runs, our entropy matches Paper Table~1 within $0.012$~nats and our Gen~PPL within $1.5$ points (\texttt{ReMDM-cap} $T=128$ matches at $42.5$ vs.\ $42.5$; \texttt{ReMDM-loop} $T=1024$ matches at $28.8$ vs.\ $28.6$). Under exact \texttt{fp64} top-$p$, entropy drops by $0.13\text{--}0.16$~nats on every diffusion row. That shift explains why \texttt{ReMDM-cap} $T=512, \eta=0.04$ drops from $0.350$ (Paper) to $0.210$ in \texttt{fp64}: $\eta=0.04$ pushes \texttt{fp64} entropy down to $5.046$ (over-cooling), whereas lowering $\eta$ to $0.02$ restores entropy to $5.167$ and peaks MAUVE (Section~\ref{sec:matched}).
+
+Across non-FB rows, our MAUVE sits $8\%\text{--}26\%$ below Table~1, including \texttt{AR} ($0.700$ vs.\ $0.760$, $-8\%$) despite matching AR Gen~PPL ($12.0$ vs.\ $12.1$) and entropy ($5.206$ vs.\ $5.22$). This offset reflects reference-sampling differences (official \texttt{main.py} draws 5,000 validation blocks with replacement via repeated \path{next(iter(valid_loader))} calls, whereas we draw without replacement), 3-seed $k$-means averaging vs.\ 1 seed, and sample variance.
+
+\paragraph{The \texttt{fb\_T128\_bf16} discrepancy.}
+Only \texttt{fb\_T128\_bf16} diverges noticeably from Paper Table~1 in Gen~PPL ($46.5$ vs.\ $42.8$) and MAUVE ($0.033$ vs.\ $0.064$) despite matching entropy ($5.448$ vs.\ $5.44$). Auditing the official \path{kuleshov-group/remdm} file \texttt{diffusion.py} (lines 686--699) rules out a porting bug: across all 128 steps, $\max|\Delta\sigma| = 2.4\times 10^{-6}$ and $\max|\Delta p_{\mathrm{unmask}}| = 3.6\times 10^{-6}$. By Proposition~\ref{prop:fb}, the released \texttt{forward-backward} formula performs a fixed $\approx 1.0$ remask per token regardless of $T$, consistent with our measured saturation by $T=512$ (Gen~PPL $32.7 \to 28.1 \to 27.5$; MAUVE $0.061 \to 0.105 \to 0.103\pm 0.016$). Paper Table~1 instead reports FB improving steadily through $T=4{,}096$ (MAUVE $0.243$), which is consistent with a fixed-step-size corrector loop whose total remasking grows with $T$ rather than the released formula.
+
+\paragraph{Second seed and cross-device variance.}
+Running a full independent second seed ($n=5{,}000$, 375 shards) at $T=1{,}024$ on Kaggle T4 (\texttt{fp16} backbone, \texttt{fp64} top-$p$) yields Gen~PPL agreement within $0.01\text{--}0.12$ points and entropy within $0.001\text{--}0.006$~nats against Seed~1 (Colab L4 \texttt{bf16}). Across the two seeds, MAUVE is $0.050\pm 0.006$ (MDLM), $0.103\pm 0.016$ (FB), and $0.374\pm 0.009$ (ReMDM-loop). Sampling half-range ($\pm 0.006$ to $\pm 0.016$) exceeds 3-seed $k$-means standard deviation ($0.001$ to $0.014$) and accounts for Seed~1's minor dip in FB from $T=512$ ($0.105$) to $T=1024$ ($0.087$; Seed~2 gives $0.118$). The headline ranking holds across both seeds: \texttt{ReMDM-loop} beats MDLM by $6.5\text{--}8.6\times$ (mean $7.5\times$) and FB by $3.1\text{--}4.4\times$ (mean $3.6\times$).
+
+\subsection{Matched-Entropy and Matched-Compute (NFE) Controls}
+\label{sec:matched}
+
+Every ReMDM setting at $p=0.9$ produces lower unigram entropy than MDLM at $p=0.9$. Because lowering entropy via a tighter nucleus threshold $p$ alone raises MAUVE and lowers Gen~PPL, raw Table~1 comparisons cannot separate genuine error correction from temperature cooling. We therefore sweep MDLM across $p\in\{0.80, 0.85, 0.90\}$ at $T\in\{128, 512, 1024\}$ and ReMDM-cap across $\eta\in\{0.01, 0.02, 0.03, 0.04\}$ at $T=512$ ($n=2{,}000$, \texttt{fp64}), then linearly interpolate MDLM's curve to each ReMDM run's exact entropy.
+
+\begin{table}[tb]
+\centering
+\caption{Matched-entropy comparison at $n = 2{,}000$ (\texttt{fp64} top-$p$). MDLM values are linearly interpolated between the two MDLM $p$-sweep points bracketing each ReMDM setting's exact unigram entropy.}
+\label{tab:matched}
+\footnotesize
+\begin{tabular}{@{}rl r rrr rr@{}}
+\toprule
+$T$ & ReMDM setting & Entropy & ReMDM MAUVE & MDLM MAUVE & Ratio & ReMDM PPL & MDLM PPL \\
+\midrule
+128 & \texttt{cap}, $\eta=0.04$ & 5.303 & 0.190 & 0.115 & $1.66\times$ & 31.1 & 35.3 \\
+512 & \texttt{cap}, $\eta=0.01$ & 5.248 & 0.393 & 0.163 & $2.41\times$ & 25.2 & 30.7 \\
+512 & \texttt{cap}, $\eta=0.02$ & 5.167 & \textbf{0.444} & 0.181 & $2.45\times$ & 20.5 & 25.3 \\
+512 & \texttt{cap}, $\eta=0.03$ & 5.104 & 0.349 & 0.163 & $2.14\times$ & 18.1 & 22.6 \\
+512 & \texttt{cap}, $\eta=0.04$ & 5.042 & 0.322 & 0.146 & $2.21\times$ & 16.5 & 19.9 \\
+1024 & \texttt{loop}, $\eta=0.02$ & 5.245 & \textbf{0.584} & 0.207 & $\mathbf{2.81\times}$ & 21.8 & 30.7 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_matched_nfe.pdf}
+  \caption{\textbf{Matched-entropy and matched-compute controls (\texttt{fp64}).} (a)~At $n=2{,}000$, ReMDM lies well above MDLM's entire $p$-sweep frontier at every step budget, widening from $1.66\times$ ($T=128$) to $2.45\times$ ($T=512, \eta=0.02$) and $2.81\times$ ($T=1024$). (b)~Comparing MAUVE within equal sample size $n$ confirms ReMDM wins even at lower NFE ($508$ vs.\ $647$ at $n=2{,}000$) and that scaling MDLM to $T=2{,}048$ ($806$~NFE, $n=1{,}000$) saturates far below \texttt{ReMDM-loop} $T=1024$.}
+  \label{fig:matched}
+\end{figure}
+
+Table~\ref{tab:matched} and Figure~\ref{fig:matched}a confirm that ReMDM's improvement is not an entropy artifact. Although lowering $p$ to $0.85$ does help MDLM (peaking at $0.122$, $0.187$, and $0.278$ for $T=128, 512, 1024$), ReMDM beats entropy-matched MDLM at every tested configuration on both MAUVE ($1.66\times$ to $2.81\times$) and Gen~PPL ($3.4$ to $8.9$ points lower), and the ratio grows monotonically with $T$.
+
+At the same nominal $T$, ReMDM executes more forward passes than MDLM because remasking invalidates the lazy hidden-state cache ($955$ vs.\ $647$ NFE at $T=1024$; $510$ vs.\ $443$ at $T=512$). Figure~\ref{fig:matched}b rules out extra compute as the explanation in two ways. First, at $n=2{,}000$, \texttt{remdm-cap} $T=512, \eta=0.02$ uses \textbf{21\% fewer network passes} than \texttt{mdlm} $T=1024, p=0.85$ ($508$ vs.\ $647$ NFE) at nearly identical entropy ($5.167$ vs.\ $5.176$) yet scores $0.444$ vs.\ $0.278$ MAUVE ($20.5$ vs.\ $25.6$ PPL). Second, extending MDLM to $T=2{,}048$ ($806$ NFE, $n=1{,}000$) leaves $p=0.90$ flat ($0.167$ vs.\ $0.186$ at $T=1024$) and caps $p=0.85$ at $0.283$ MAUVE against $0.657$ for \texttt{ReMDM-loop} $T=1024$ ($955$ NFE). Note that under \texttt{fp64}, \texttt{ReMDM-loop} at $T=2{,}048$ ($\eta=0.02$, $1{,}671$ NFE) dips slightly to $0.596$ as entropy falls to $5.171$, confirming again that $\eta$ should be tuned down when increasing steps under exact top-$p$.
+
+\subsection{Corruption Diagnostic and Self-Surprisal Remasking (\texttt{remdm-repredict})}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig3_diag_repredict.pdf}
+  \caption{\textbf{Corruption diagnostic and \texttt{remdm-repredict} screening.} (a)~ROC~AUC for detecting 5\% unigram-corrupted tokens across 500 OWT validation blocks (511,000 tokens): sparse 2\% re-prediction reaches $0.993$ vs.\ $0.925$ for stale placed confidence and $0.789$ for untrained raw unmasked logits. (b)~RTX~3060 screening on \texttt{mdlm-owt} ($T=128, n=8$, per-sequence \texttt{gpt2} PPL): \texttt{remdm-repredict} strictly dominates MDLM and \texttt{remdm-cap} on the entropy--perplexity Pareto frontier at $+3.1\%$ NFE overhead.}
+  \label{fig:diag}
+\end{figure}
+
+In the official codebase, \texttt{remdm-conf} computes per-position remask probabilities via a softmax over stored confidences across all $L=1{,}024$ positions, yielding near-uniform $O(1/L)$ weights and minimal remasking ($0.197$ MAUVE at $n=1{,}000$, nearly indistinguishable from MDLM's $0.186$). Even with a sharper allocation rule, \texttt{remdm-conf} relies on the confidence recorded at the earlier step when a token first unmasked under partial context.
+
+To test which internal signal actually detects errors in an MDLM sequence, \texttt{diagnose.py} corrupts 5\% of tokens in 500 OpenWebText validation blocks ($511{,}000$ tokens) with random unigram replacements and ranks all positions using three signals from \texttt{mdlm-owt} (Figure~\ref{fig:diag}a):
+\begin{itemize}
+  \item \textbf{Raw unmasked logits (\texttt{raw}, $0.7891$ AUROC, 100\% coverage):} $-\log p_\theta(x_0^i\mid x_0)$ with zero masks. Weak because SUBS carry-over never trains the denoiser on unmasked positions.
+  \item \textbf{Placed confidence (\texttt{placed}, $0.9254$ AUROC, 99.95\% coverage):} confidence when the token is masked alongside a random mask fraction, mirroring \texttt{remdm-conf}. Stale relative to the completed context.
+  \item \textbf{Sparse re-prediction (\texttt{repredict}, $0.9926$ AUROC, 98.1\% coverage):} masking a sparse 2\% subset of tokens and scoring $-p_\theta(x^i \mid x_{\text{probe}})$ with 98\% visible bidirectional context.
+\end{itemize}
+
+\paragraph{Operationalizing the signal (\texttt{remdm-repredict}).}
+We turn the $0.993$ diagnostic signal into an inference-time sampler inside the \texttt{remdm-loop} schedule (\texttt{samplers.py}). During Phase~2 ($t_{\mathrm{off}} < t \le t_{\mathrm{on}}$), every \texttt{repredict\_every} steps ($16$ by default) the sampler masks a random \texttt{repredict\_frac} ($5\%$) probe of eligible unmasked positions in one batched forward pass, updates their surprisal $s_i = \mathrm{clip}(-\log p_\theta(x^i \mid x_{\text{probe}}), 0, 14)$ on the same scale as draft surprisal, and allocates the step's remasking budget proportionally to $\mathrm{softmax}(s / \tau)$:
+\begin{equation}
+  \sigma_{t,i} = \mathrm{clip}\!\left(\sigma_t \cdot N_{\mathrm{elig}} \cdot \frac{\exp(s_i/\tau)}{\sum_{j\in\mathcal{E}} \exp(s_j/\tau)},\; 0,\; 1\right),
+\end{equation}
+where $\mathcal{E}$ is the set of $N_{\mathrm{elig}}$ eligible unmasked tokens and $\tau$ is the probe temperature. Because the expected remask count $\sum_{i\in\mathcal{E}} \sigma_{t,i}$ matches uniform $\sigma_t N_{\mathrm{elig}}$ (up to clipping), \texttt{remdm-repredict} preserves the loop schedule's masked fraction while steering remasks toward genuinely surprising tokens.
+
+\begin{table}[t]
+\centering
+\caption{RTX~3060 screening of \texttt{remdm-repredict} via \texttt{tune.py} (\texttt{fp64}, $T=128$, per-sequence \texttt{gpt2} Gen~PPL; distinct from Table~\ref{tab:table1}'s $n=5{,}000$ corpus \texttt{gpt2-large} evaluation). Left: \texttt{mdlm-owt} ($L=1024, n=8$). Right: decoded-text sweep across all three 36.9M TinyStories checkpoints ($L=256, n=16$). Asterisks ($^*$) denote Pareto-optimal configs on (entropy $\uparrow$, Gen~PPL $\downarrow$).}
+\label{tab:repredict}
+\scriptsize
+\setlength{\tabcolsep}{4.2pt}
+\begin{tabular}{@{}l rrr c | l rrr@{}}
+\toprule
+\multicolumn{5}{c|}{\texttt{mdlm-owt} ($T=128, L=1024, n=8$)} & \multicolumn{4}{c}{TinyStories 3-Way ($T=128, L=256, n=16$, PPL $\downarrow$)} \\
+Config & Ent $\uparrow$ & PPL $\downarrow$ & NFE & Par. & Config & \texttt{ts\_cont} & \texttt{ts\_disc} & \texttt{nocarry} \\
+\midrule
+\texttt{repredict} ($\eta=0.04$) & 5.217 & \textbf{22.61} & 132.0 & $*$ & \texttt{repredict} ($\eta=0.02$) & \textbf{15.82}$^*$ & \textbf{15.86}$^*$ & \textbf{16.43}$^*$ \\
+\texttt{repredict} ($\eta=0.02$) & 5.321 & \textbf{25.40} & 132.1 & $*$ & \texttt{mdlm} ($p=0.85$) & 16.99$^*$ & 16.71 & 18.11 \\
+\texttt{repredict} (ev8, $\tau=0.5$) & 5.317 & 27.02 & 136.0 & & \texttt{cap} ($\eta=0.02$) & 17.20$^*$ & 17.76$^*$ & 18.42$^*$ \\
+\texttt{cap} ($\eta=0.02$) & 5.226 & 28.64 & 128.0 & & \texttt{conf} ($p=0.90$) & 18.47 & 17.30 & 18.45 \\
+\texttt{mdlm} ($p=0.85$) & 5.261 & 30.66 & 128.0 & & \texttt{mdlm} ($p=0.90$) & 18.71 & 18.34 & 19.47 \\
+\texttt{cap} ($\eta=0.04$) & 5.317 & 33.49 & 128.0 & & \texttt{loop} ($\eta=0.02$) & 19.25 & 18.92 & 19.53$^*$ \\
+\texttt{mdlm} ($p=0.90$) & 5.339 & 41.15 & 128.0 & & Mean NFE (\texttt{repredict} vs.\ \texttt{mdlm}) & \multicolumn{3}{c}{$130.3$ vs.\ $111.6$} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:repredict} and Figure~\ref{fig:diag}b report screening benchmarks run on an RTX~3060 using \texttt{tune.py}. On \texttt{mdlm-owt} ($T=128, n=8$), \texttt{remdm-repredict} ($\eta=0.02$, \texttt{every=16}, \texttt{frac=0.05}, $\tau=1.0$) reaches $25.40$ \texttt{gpt2} Gen~PPL at $5.321$ entropy ($132.1$ NFE, $+3.1\%$ overhead), strictly dominating \texttt{mdlm} $p=0.85$ ($30.66$ / $5.261$), \texttt{remdm-cap} $\eta=0.02$ ($28.64$ / $5.226$), and \texttt{remdm-cap} $\eta=0.04$ ($33.49$ / $5.317$) on both fluency and diversity. Setting $\eta=0.04$ reduces Gen~PPL further to $22.61$ ($-26.3\%$ vs.\ \texttt{mdlm} $p=0.85$). Doubling probe frequency (\texttt{every=8}, $\tau=0.5$) adds $4$ NFEs without improving quality, confirming that sparse periodic refreshes suffice. We emphasize that these tuning benchmarks use small screening sample sizes ($n=8$ on OWT, $n=16$ on TinyStories) with \texttt{gpt2} rather than $n=5{,}000$ \texttt{gpt2-large} MAUVE; large-$n$ MAUVE verification remains future work.
+
+\subsection{From-Scratch TinyStories Training and Carry-Over Ablation}
+
+To verify MDLM training end-to-end without relying on pretrained weights, we trained three 36.9M-parameter DiTs from scratch on TinyStories~\cite{eldan2023tinystories} using a custom 8,192-token byte-level BPE tokenizer ($L=256$, $540.1$M train tokens, $5.5$M valid tokens, BOS/EOS~$=0$, \mask{}~$=1$). Every model trained for 45,000 steps (batch size $64$, $737$M tokens seen, AdamW lr $3\times 10^{-4}$ with 2,500-step warmup, EMA decay $0.9999$) on Kaggle T4~$\times 2$ across three objectives: continuous-time SUBS (\texttt{ts\_cont}, $T=0$), discrete-time SUBS (\texttt{ts\_disc}, $T=1{,}000$), and discrete-time D3PM without carry-over (\texttt{ts\_disc\_nocarry}, $T=1{,}000$).
+
+\begin{table}[tb]
+\centering
+\caption{From-scratch 36.9M TinyStories training ablation (45,000 steps, 737M tokens). All three EMA checkpoints are evaluated on the exact same 4,096 validation blocks $\times$ 4 passes.}
+\label{tab:tinystories}
+\footnotesize
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}ll r rrr@{}}
+\toprule
+Run & Training objective & T4 hours & Cont.\ SUBS PPL & Disc.\ SUBS PPL & $t=0$ Recon NLL \\
+\midrule
+\texttt{ts\_cont} & Continuous-time SUBS ($T=0$) & 6.23 & 5.890 & 5.907 & 0.2768 \\
+\texttt{ts\_disc} & Discrete-time SUBS ($T=1000$) & 6.24 & 5.913 & 5.931 & 0.2927 \\
+\texttt{ts\_disc\_nocarry} & Discrete D3PM, no carry-over ($T=1000$) & 11.01 & \textbf{5.882} & \textbf{5.899} & \textbf{0.0000} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig4_tinystories.pdf}
+  \caption{\textbf{TinyStories 36.9M ablation.} (a)~Validation perplexity over 45,000 steps with a 20k--45k zoom inset showing all three runs converging within $0.5\%$. (b)~Decoded-text \texttt{gpt2} Gen~PPL across samplers ($T=128, n=16$): \texttt{remdm-repredict} ($\eta=0.02$) beats every other sampler on all three training objectives.}
+  \label{fig:tinystories}
+\end{figure}
+
+Table~\ref{tab:tinystories} and Figure~\ref{fig:tinystories} reveal three concrete findings. First, all three objectives converge within $0.5\%$ on the shared continuous SUBS bound ($5.882\text{--}5.913$ PPL), and the continuous bound is tighter than the discrete $T=1000$ bound by $0.003$~nats ($0.017$~PPL) on every checkpoint. Second, removing carry-over increases wall-clock training time by $1.76\times$ ($11.01$~h vs.\ $6.24$~h) because each step must run a second forward pass on clean $x_0$ for the $t=0$ reconstruction term; this extra loss drives $t=0$ reconstruction NLL from $0.28\text{--}0.29$ down to $0.0000$ (directly illustrating why SUBS models leave unmasked logits untrained). Third, in decoded-text generation (Table~\ref{tab:repredict} right and Figure~\ref{fig:tinystories}b), both SUBS models outperform no-carry D3PM under baseline \texttt{mdlm} ($18.71$/$18.34$ vs.\ $19.47$), and \texttt{remdm-repredict} ($\eta=0.02$) achieves the best fluency on every checkpoint ($15.82$, $15.86$, and $16.43$, cutting perplexity $13.5\%\text{--}15.6\%$ at matched $4.26\text{--}4.31$ entropy).
+
+\subsection{Qualitative Error Analysis}
+
+Examining real generation trajectories from our saved traces (\texttt{demo\_ui/replays/}) connects our quantitative metrics to concrete linguistic failure modes (Table~\ref{tab:qualitative}).
+
+\begin{table}[htbp]
+\centering
+\caption{Qualitative comparison and error analysis from recorded GPU trajectories ($L=256$, shared seed within each pair).}
+\label{tab:qualitative}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.15\textwidth} p{0.40\textwidth} p{0.40\textwidth}@{}}
+\toprule
+Case & Left / Baseline excerpt & Right / Comparison excerpt \\
+\midrule
+\multicolumn{3}{@{}p{0.97\textwidth}@{}}{\textbf{Case 1: Locked-in early error vs.\ iterative revision} (\texttt{mdlm-owt}, $T=512$, seed 42, prompt: \emph{``Researchers studying discrete diffusion models noticed that''})} \\
+\midrule
+\texttt{mdlm} (0 remasks) vs.\ \texttt{remdm-loop} (1,171 remasks) &
+\emph{``...in perhaps a random proof-of-concept, a solid-state cavity... orientate on a specimen's lattice sheet... \textbf{They surprised what they found}, and left all sorts of clues...''} &
+\emph{``...the \textbf{effects} of \textbf{latent} variables, such as \textbf{context} or simple decision-set changes caused by nearby variables, are more likely to be significant... \textbf{dynamics} of the network...''} \\
+\multicolumn{3}{@{}p{0.97\textwidth}@{}}{\emph{Revision trail:} On \texttt{remdm-loop}, pos~11 revised \texttt{s44:"random"} $\to$ \texttt{s455:"latent"}; pos~16 revised \texttt{s31:"seasons"} $\to$ \texttt{s261:"age"} $\to$ \texttt{s282:"weights"} $\to$ \texttt{s482:"context"}; pos~58 revised 7 times (\texttt{"environment"} $\to$ \texttt{"weights"} $\to\dots\to$ \texttt{"dynamics"}). MDLM cannot undo \emph{``They surprised what they found''} once unmasked.} \\
+\midrule
+\multicolumn{3}{@{}p{0.97\textwidth}@{}}{\textbf{Case 2: Precision divergence under identical seed} (\texttt{mdlm-owt}, $T=128$, unconditional, seed 12, 193/256 tokens differ)} \\
+\midrule
+\texttt{fp64} (Ent 4.654) vs.\ \texttt{bf16}-official (Ent 4.849) &
+\emph{``..., unfortunately, the lowest common denominator. Those left in orbit will likely feel that he's not the nominee. Donald Trump's presidential campaign has been held...''} &
+\emph{``...man's spirit the lowest common denominator. Those words are what will be remembered by generations; remembered for his comeback in the London Olympics Series.''} \\
+\multicolumn{3}{@{}p{0.97\textwidth}@{}}{\emph{Cause:} Both start from identical noise draws and share \emph{``the lowest common denominator. Those''}, but the \texttt{bf16} cumsum stall disables top-$p$ on flat early steps, injecting higher-entropy topic drift ($+0.195$~nats on this single sample).} \\
+\midrule
+\multicolumn{3}{@{}p{0.97\textwidth}@{}}{\textbf{Case 3: Bidirectional entity-binding leak in middle infilling} (\texttt{ts\_cont}, 36.9M, $T=256$, seed 7)} \\
+\midrule
+Pinned prefix (fox) + suffix (bird) &
+\emph{MDLM:} \emph{``...a little bird said to him, `What do you found, little \textbf{wolf}?'... The little \textbf{rabbit} tried to resist, but the fox was smart.''} &
+\emph{ReMDM-cap ($\eta=0.04$):} \emph{``One day, he \textbf{flew} to the pond... He \textbf{flew} to the edge of the river... The fox was scared and tried to \textbf{fly} away from the bird.''} \\
+\multicolumn{3}{@{}p{0.97\textwidth}@{}}{\emph{Cause:} Pinning \emph{``the fox and the little bird''} in the suffix proves genuine bidirectional conditioning, but at 36.9M parameters MDLM drifts across animal entities (\emph{wolf}, \emph{rabbit}), while ReMDM-cap locks tightly onto \emph{fox/bird} yet leaks bird verbs (\emph{flew}) onto the fox.} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Limitations, Reproducibility, and Team Contributions}
+
+\paragraph{Limitations and differences from the paper.}
+We note five clear boundaries on our findings:
+\begin{enumerate}
+  \item \textbf{Pretrained OWT weights:} Training a 169.6M OpenWebText denoiser from scratch exceeds course compute, so OWT evaluation uses the official checkpoint (verified at Gate~1), while from-scratch training is studied at 36.9M parameters on TinyStories (single seed).
+  \item \textbf{Step budgets omitted:} We did not run $T=4{,}096$ or Discrete Flow Matching (DFM) baselines; our $T=2{,}048$ compute check uses $n=1{,}000$ samples and is compared strictly against $n=1{,}000$ baselines.
+  \item \textbf{Schedule mixing across $T$:} Following Wang et al.~\cite{wang2025remdm}, headline ReMDM uses \texttt{remdm-cap} at $T\in\{128,512\}$ and \texttt{remdm-loop} at $T=1024$; therefore scaling across $T$ mixes two schedules.
+  \item \textbf{Screening scale for \texttt{remdm-repredict}:} Our \texttt{remdm-repredict} benchmarks in Table~\ref{tab:repredict} use $n=8$ (OWT) and $n=16$ (TinyStories) under \texttt{gpt2} per-sequence PPL rather than $n=5{,}000$ \texttt{gpt2-large} MAUVE.
+  \item \textbf{Hardware fault handling:} Local RTX~3070 runs exhibited intermittent \texttt{cudaErrorIllegalAddress} faults even at stock clocks ($6{,}801$~MHz, $65^\circ$C), requiring batch-size-1 scoring and retry supervision; all first-seed sampling therefore ran on Colab L4 and second-seed sampling on Kaggle T4~$\times 2$.
+\end{enumerate}
+
+\paragraph{Compute summary and reproducibility.}
+All code, 66 unit tests, exported result snapshots (\path{demo_ui/results_snapshot.json}, \path{tuning_snapshot.json}), and 3 pre-recorded traces live in our repository. Total compute spanned four devices: Colab L4 (first-seed OWT sampling, $\approx 2{,}460$ shards), local RTX~3070 8~GB (all scoring, $n=5{,}000$ MAUVE/PPL, early sweeps, and demo recording), Kaggle T4~$\times 2$ (375 second-seed shards, $T=2{,}048$ $p=0.85$, and 23.5 GPU-hours of TinyStories training), and local RTX~3060 12~GB (500-block corruption diagnostic and all \texttt{remdm-repredict} tuning sweeps).
+
+\paragraph{Team contributions.}
+Table~\ref{tab:contrib} records the division of implementation and experimental ownership between both group members. All reused external resources (\path{kuleshov-group/mdlm-owt}, \texttt{ar.ckpt}, GPT-2 tokenizer, GPT-2 Large scorer, and \texttt{mauve-text}) are clearly separated from code written from scratch.
+
+\begin{table}[htbp]
+\centering
+\caption{Division of implementation, compute, and analysis across group members.}
+\label{tab:contrib}
+\footnotesize
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.23\textwidth} p{0.73\textwidth}@{}}
+\toprule
+Member & Owned components and experiments \\
+\midrule
+\textbf{Muhammad Rohaan Mirza} (2023495) &
+Core DiT SDPA port (\texttt{model.py}), MDLM losses (\texttt{diffusion.py}), lazy-caching samplers and distribution tests (\texttt{samplers.py}, \texttt{tests/test\_samplers.py}), Colab L4 first-seed sampling driver (\texttt{colab\_cli\_worker.py}), \texttt{bf16} top-$p$ cumsum root-cause diagnosis and FB analysis, full $n=5{,}000$/$n=2{,}000$/$n=1{,}000$ scoring on RTX~3070 (\texttt{score.py}), TinyStories 3-way training on Kaggle T4 (\texttt{train.py}, \texttt{data.py}), and base demo UI (\texttt{demo.py}, \texttt{demo\_ui/}). \\
+\addlinespace[4pt]
+\textbf{Ahmad Saeed Zaidi} (2023073) &
+Kaggle T4~$\times 2$ second-seed sampling pipeline (\texttt{kaggle\_worker.py}, 375 shards across \texttt{mdlm}, \texttt{fb}, \texttt{remdm-loop}), 500-block corruption diagnostic on RTX~3060 (\texttt{diagnose.py}), unified checkpoint loader (\texttt{model.load\_checkpoint}), \texttt{remdm-repredict} sampler and tuning harness (\texttt{tune.py}, \texttt{tests/test\_tuning.py}), RTX~3060 OWT and 3-way TinyStories tuning benchmarks, and multi-checkpoint workbench upgrades (confidence telemetry, dynamics chart, cross-model compare, tuning tab, ARIA tests). \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Conclusion}
+
+Our independent reproduction confirms the core claim of ReMDM~\cite{wang2025remdm}: adding marginal-preserving stochastic remasking enables inference-time scaling on a pretrained masked diffusion model with zero retraining, lifting MAUVE by $7.5\times$ over MDLM at $T=1{,}024$ across two seeds and by $1.66\text{--}2.81\times$ when strictly matched on sample entropy and NFE. At the same time, auditing the implementation exposed a hidden \texttt{bfloat16} top-$p$ cumulative-sum stall that governs Paper Table~1's exact entropy and perplexity values, showed why the released forward-backward branch saturates at one remask per token, and demonstrated via a 500-block corruption diagnostic that sparse bidirectional re-prediction ($0.993$ AUROC) outperforms both stale unmask confidence and untrained SUBS logits. Turning that finding into \texttt{remdm-repredict} improves perplexity across both OpenWebText and our from-scratch 36.9M TinyStories checkpoints at roughly 3\% extra compute, pointing toward targeted self-surprisal remasking as a practical next step for discrete diffusion decoding.
+
+{\small
+\bibliographystyle{abbrv}
+\bibliography{references}
+}
+
+\end{document}
