@@ -286,6 +286,93 @@ def decode_tokens(tokens, tokenizer, mask_id=MASK_ID):
     return tokenizer.batch_decode(rows)
 
 
+def resolve_decoder_tokenizer(vocab, checkpoint_path=None, tokenizer_path=None):
+    """Resolve a HuggingFace ``tokenizers.Tokenizer`` for a non-GPT-2 vocab.
+
+    With tokenizer_path, loads that file directly. Otherwise, for the
+    8192-vocab TinyStories BPE checkpoints, looks for tinystories_bpe8k.json
+    next to the checkpoint's runs/ root (``<runs>/data/tinystories_bpe8k.json``)
+    and then under this checkout's ``runs/data/``.
+
+    Returns ``(tokenizer, source, error)``. On success ``error`` is None; on
+    failure ``tokenizer`` is None and ``error`` explains why.
+    """
+    candidates = []
+    if tokenizer_path is not None:
+        path = Path(tokenizer_path)
+        if not path.exists():
+            return None, None, f"tokenizer file not found: {path}"
+        candidates = [path]
+    elif vocab is not None and int(vocab) == 8192:
+        if checkpoint_path:
+            ckpt = Path(checkpoint_path)
+            parents = ckpt.parents
+            if len(parents) >= 3:
+                candidates.append(parents[2] / "data" / "tinystories_bpe8k.json")
+        candidates.append(Path(__file__).resolve().parent / "runs" / "data"
+                          / "tinystories_bpe8k.json")
+        existing = [c for c in candidates if c.exists()]
+        if not existing:
+            return None, None, ("no tinystories_bpe8k.json found for vocab "
+                                f"{vocab}; pass --tokenizer PATH")
+        candidates = existing
+    else:
+        return None, None, (f"no decoder tokenizer configured for vocabulary "
+                            f"{vocab}; pass --tokenizer PATH")
+    try:
+        from tokenizers import Tokenizer
+    except ImportError:
+        return None, None, "the 'tokenizers' package is not installed"
+    chosen = candidates[0]
+    try:
+        return Tokenizer.from_file(str(chosen)), str(chosen), None
+    except Exception as exc:
+        return None, str(chosen), (f"failed to load tokenizer {chosen}: "
+                                   f"{type(exc).__name__}: {exc}")
+
+
+def _tokenizer_eos_id(tokenizer, default=0):
+    """Best-effort EOS token id of a ``tokenizers.Tokenizer``."""
+    for name in ("<|endoftext|>", "<eos>", "</s>", "<|eos|>"):
+        try:
+            tid = tokenizer.token_to_id(name)
+        except Exception:
+            tid = None
+        if tid is not None:
+            return int(tid)
+    return int(default)
+
+
+def decode_generated_tokens(tokens, tokenizer, mask_id=None, eos_id=0,
+                            vocab_size=None):
+    """Decode generated token-ID rows with a HF ``tokenizers.Tokenizer``.
+
+    Mask IDs, out-of-range IDs and EOS padding are dropped (EOS also splits
+    chunks so padding/separators do not glue words together); chunks are
+    decoded with ``skip_special_tokens=True`` and joined into one string per
+    row. Rows that decode to nothing yield an empty string.
+    """
+    texts_out = []
+    for row in tokens.to(torch.int64).cpu().tolist():
+        chunks = [[]]
+        for tok in row:
+            if tok == mask_id or (vocab_size is not None and tok >= int(vocab_size)):
+                continue
+            if eos_id is not None and tok == int(eos_id):
+                chunks.append([])
+                continue
+            chunks[-1].append(int(tok))
+        pieces = []
+        for chunk in chunks:
+            if not chunk:
+                continue
+            text = tokenizer.decode(chunk, skip_special_tokens=True)
+            if text and text.strip():
+                pieces.append(text.strip())
+        texts_out.append(" ".join(pieces))
+    return texts_out
+
+
 def _forward_logits(model, x, device, use_autocast):
     if use_autocast and str(device).startswith("cuda"):
         with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -333,6 +420,39 @@ def gen_ppl_per_text(texts, model, tokenizer, device="cuda", batch_size=1,
             for s, c in zip(nll_sum, count)]
 
 
+class GPT2Evaluator:
+    """Score generated token rows under an AR model (GPT-2) in text space.
+
+    ``decode_fn`` maps a ``(n, length)`` int tensor of generated token IDs to
+    a list of UTF-8 strings. For GPT-2 vocab checkpoints it defaults to
+    ``decode_tokens``; for other vocabularies it decodes through the
+    checkpoint tokenizer and re-tokenizes with the AR tokenizer.
+    """
+
+    def __init__(self, model, tokenizer, device="cuda", batch_size=1,
+                 max_length=1024, use_autocast=True, decode_fn=None,
+                 mask_id=MASK_ID):
+        self.model = model
+        self.tokenizer = tokenizer
+        self.device = device
+        self.batch_size = int(batch_size)
+        self.max_length = int(max_length)
+        self.use_autocast = bool(use_autocast)
+        self.decode_fn = decode_fn
+        self.mask_id = mask_id
+
+    def decode(self, tokens):
+        if self.decode_fn is not None:
+            return list(self.decode_fn(tokens))
+        return decode_tokens(tokens, self.tokenizer, self.mask_id)
+
+    def score_texts(self, texts, batch_size=None):
+        return gen_ppl_per_text(
+            list(texts), self.model, self.tokenizer, device=self.device,
+            batch_size=int(batch_size or self.batch_size),
+            max_length=self.max_length, use_autocast=self.use_autocast)
+
+
 def load_eval_model(name, device="cuda", cache_dir=None):
     """Load an AR model and its tokenizer, preferring the local cache.
 
@@ -371,7 +491,7 @@ def resolve_device(device):
 
 def evaluate_config(model, cfg, n_samples=16, batch_size=4, device="cuda", seed=0,
                     mask_id=MASK_ID, ppl_model=None, ppl_tokenizer=None, length=None,
-                    return_samples=False):
+                    return_samples=False, evaluator=None):
     """Sample with one configuration and measure it.
 
     Returns the metric row; with return_samples the row also carries the
@@ -420,11 +540,16 @@ def evaluate_config(model, cfg, n_samples=16, batch_size=4, device="cuda", seed=
         if hasattr(cfg, key):
             row[key] = getattr(cfg, key)
 
-    if ppl_model is not None and ppl_tokenizer is not None:
+    if evaluator is None and ppl_model is not None and ppl_tokenizer is not None:
+        evaluator = GPT2Evaluator(
+            ppl_model, ppl_tokenizer, device=device, batch_size=batch_size,
+            decode_fn=lambda toks: decode_tokens(toks, ppl_tokenizer, mask_id),
+            mask_id=mask_id)
+    if evaluator is not None:
         try:
-            texts = decode_tokens(tokens, ppl_tokenizer, mask_id)
-            ppls = [p for p in gen_ppl_per_text(texts, ppl_model, ppl_tokenizer,
-                                                device=device)
+            texts = evaluator.decode(tokens)
+            texts = [t for t in texts if isinstance(t, str) and t.strip()]
+            ppls = [p for p in evaluator.score_texts(texts)
                     if np.isfinite(p)]
             if ppls:
                 row["gen_ppl_mean"] = float(np.mean(ppls))
@@ -624,7 +749,7 @@ def run_tuning(configs=None, checkpoint=None, model=None, checkpoint_meta=None,
                out_dir="runs/tuning", seed=0, device="cuda", length=None,
                eval_model="gpt2", force_eval_model=False, save_samples=False,
                run_diagnostic=False, diag_data=None, diag_blocks=64, precision="fp64",
-               mask_id=None, print_table=True):
+               mask_id=None, print_table=True, tokenizer=None):
     """Tune a checkpoint over a grid and write the results.
 
     Writes <out_dir>/tuning_results.csv and <out_dir>/tuning_results.json.
@@ -647,18 +772,47 @@ def run_tuning(configs=None, checkpoint=None, model=None, checkpoint_meta=None,
         configs = build_grid(preset, **(grid_kwargs or {}))
 
     ppl_model = ppl_tokenizer = None
+    decoder_tokenizer = None
+    decode_fn = None
+    eval_mode = "disabled"
+    eval_tokenizer_path = None
     eval_status = "none"
     if eval_model and str(eval_model).lower() != "none":
         vocab = meta.get("vocab_size")
         if vocab is not None and int(vocab) != GPT2_VOCAB_WITH_MASK and not force_eval_model:
-            eval_status = (f"skipped: checkpoint vocabulary {vocab} != "
-                           f"{GPT2_VOCAB_WITH_MASK}")
+            ckpt_path = meta.get("resolved_path") or meta.get("source") or checkpoint
+            decoder_tokenizer, tok_source, tok_err = resolve_decoder_tokenizer(
+                vocab, checkpoint_path=ckpt_path, tokenizer_path=tokenizer)
+            if decoder_tokenizer is None:
+                eval_status = (f"skipped: checkpoint vocabulary {vocab} != "
+                               f"{GPT2_VOCAB_WITH_MASK}; {tok_err}")
+            else:
+                try:
+                    ppl_model, ppl_tokenizer = load_eval_model(eval_model, device=device)
+                    eos_id = _tokenizer_eos_id(decoder_tokenizer)
+                    decode_fn = lambda toks: decode_generated_tokens(
+                        toks, decoder_tokenizer, mask_id=mask_id, eos_id=eos_id,
+                        vocab_size=vocab)
+                    eval_tokenizer_path = tok_source
+                    eval_mode = "decoded_text"
+                    eval_status = "ok"
+                except Exception as exc:
+                    eval_status = f"error: {type(exc).__name__}: {exc}"
         else:
             try:
                 ppl_model, ppl_tokenizer = load_eval_model(eval_model, device=device)
+                eval_mode = "direct_tokens"
                 eval_status = "ok"
             except Exception as exc:
                 eval_status = f"error: {type(exc).__name__}: {exc}"
+
+    evaluator = None
+    if ppl_model is not None and ppl_tokenizer is not None:
+        if decode_fn is None:
+            decode_fn = lambda toks: decode_tokens(toks, ppl_tokenizer, mask_id)
+        evaluator = GPT2Evaluator(ppl_model, ppl_tokenizer, device=device,
+                                  batch_size=batch_size, decode_fn=decode_fn,
+                                  mask_id=mask_id)
 
     rows, samples = [], []
     total = len(configs)
@@ -667,7 +821,8 @@ def run_tuning(configs=None, checkpoint=None, model=None, checkpoint_meta=None,
         row = evaluate_config(model, cfg, n_samples=n_samples, batch_size=batch_size,
                               device=device, seed=seed, mask_id=mask_id,
                               ppl_model=ppl_model, ppl_tokenizer=ppl_tokenizer,
-                              length=length, return_samples=save_samples)
+                              length=length, return_samples=save_samples,
+                              evaluator=evaluator)
         samples.append(row.pop("_samples", None))
         rows.append(row)
         if print_table:
@@ -684,12 +839,14 @@ def run_tuning(configs=None, checkpoint=None, model=None, checkpoint_meta=None,
     out.mkdir(parents=True, exist_ok=True)
 
     if save_samples:
-        _save_samples(out, rows, samples, ppl_tokenizer, mask_id)
+        _save_samples(out, rows, samples, ppl_tokenizer, mask_id, decode_fn=decode_fn)
 
     payload = {
         "checkpoint_meta": meta,
         "eval_model": eval_model if eval_model else "none",
         "eval_status": eval_status,
+        "eval_mode": eval_mode,
+        "eval_tokenizer": eval_tokenizer_path,
         "steps": int(steps),
         "n_samples": int(n_samples),
         "batch_size": int(batch_size),
@@ -743,7 +900,7 @@ def _default_diag_data():
         return None
 
 
-def _save_samples(out, rows, samples, tokenizer, mask_id):
+def _save_samples(out, rows, samples, tokenizer, mask_id, decode_fn=None):
     """Write the sampled tokens of every configuration, plus a text preview."""
     sdir = out / "samples"
     sdir.mkdir(parents=True, exist_ok=True)
@@ -755,7 +912,10 @@ def _save_samples(out, rows, samples, tokenizer, mask_id):
         torch.save({"tokens": sample_set["tokens"], "nfe": sample_set["nfe"],
                     "config_id": cid, "sampler": row["sampler"]},
                    sdir / f"{cid}.pt")
-        if tokenizer is not None:
+        if decode_fn is not None:
+            text = decode_fn(sample_set["tokens"][:1])[0]
+            preview.append(f"===== {cid} =====\n{text}\n")
+        elif tokenizer is not None:
             text = decode_tokens(sample_set["tokens"][:1], tokenizer, mask_id)[0]
             preview.append(f"===== {cid} =====\n{text}\n")
     if preview:
@@ -784,6 +944,8 @@ def build_parser():
                     help="AR model for the generative perplexity, or 'none'")
     ap.add_argument("--force-eval-model", action="store_true",
                     help="score even when the checkpoint vocabulary is not GPT-2's")
+    ap.add_argument("--tokenizer", default=None,
+                    help="tokenizer JSON (HF tokenizers) for decoded-text evaluation")
     ap.add_argument("--precision", default="fp64", choices=["fp64", "fp32", "bf16-official"])
     ap.add_argument("--save-samples", action="store_true")
     ap.add_argument("--run-diagnostic", action="store_true")
@@ -826,7 +988,8 @@ def main(argv=None):
                device=args.device, length=args.length, eval_model=args.eval_model,
                force_eval_model=args.force_eval_model, save_samples=args.save_samples,
                run_diagnostic=args.run_diagnostic, diag_data=args.diag_data,
-               diag_blocks=args.diag_blocks, precision=args.precision)
+               diag_blocks=args.diag_blocks, precision=args.precision,
+               tokenizer=args.tokenizer)
     return 0
 
 

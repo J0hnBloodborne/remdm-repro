@@ -452,3 +452,195 @@ def test_pareto_frontier_consistent_axis_with_missing_ppl():
     rows[1]["entropy_mean"] = 3.5
     out2 = tune.pareto_frontier(rows)
     assert {r["config_id"] for r in out2 if r["pareto"]} == {"scored"}
+
+
+# ---------------------------------------------------------------------------
+# decoded-text generative perplexity for non-GPT-2 vocabularies
+# ---------------------------------------------------------------------------
+
+def _write_wordlevel_tokenizer(path, vocab=None):
+    """Save a tiny HuggingFace tokenizers JSON file."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+
+    vocab = vocab or {"<eos>": 0, "<mask>": 1, "hello": 2, "story": 3}
+    tok = Tokenizer(WordLevel(vocab=vocab, unk_token="<eos>"))
+    tok.pre_tokenizer = Whitespace()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tok.save(str(path))
+    return path
+
+
+class FakeDecoderTokenizer:
+    """Minimal tokenizers.Tokenizer stand-in with decode()."""
+
+    def __init__(self, id2word=None):
+        self.id2word = id2word or {2: "hello", 3: "world", 4: "story"}
+
+    def decode(self, ids, skip_special_tokens=True):
+        words = []
+        for i in ids:
+            w = self.id2word.get(int(i))
+            if w is None:
+                continue
+            if skip_special_tokens and w.startswith("<"):
+                continue
+            words.append(w)
+        return " ".join(words)
+
+
+class FakeGpt2Tokenizer:
+    eos_token_id = 0
+
+    def __init__(self, vocab_size=6, out_tokens=(1, 2, 3)):
+        self.vocab_size = vocab_size
+        self.out_tokens = list(out_tokens)
+
+    def __call__(self, text, truncation=True, max_length=1024):
+        toks = self.out_tokens if text.strip() else []
+        return {"input_ids": toks[:max_length]}
+
+
+class FakeGpt2Model:
+    """Deterministic AR model with uniform logits -> perplexity = vocab_size."""
+
+    class _Out:
+        def __init__(self, logits):
+            self.logits = logits
+
+    def __init__(self, vocab_size=6):
+        self.vocab_size = vocab_size
+        self.calls = 0
+
+    def __call__(self, x):
+        self.calls += 1
+        b, t = x.shape
+        return self._Out(torch.zeros(b, t, self.vocab_size, device=x.device))
+
+
+def test_resolve_decoder_tokenizer_autodiscovery_and_explicit(tmp_path):
+    # checkpoint at <root>/runs/train/<name>/last.pt -> <root>/runs/data/...
+    runs = tmp_path / "runs"
+    tok_path = _write_wordlevel_tokenizer(runs / "data" / "tinystories_bpe8k.json")
+    ckpt = runs / "train" / "ts_cont" / "last.pt"
+    tok, source, err = tune.resolve_decoder_tokenizer(8192, checkpoint_path=ckpt)
+    assert err is None
+    assert tok is not None
+    assert Path(source) == tok_path
+
+    # explicit --tokenizer works for any vocabulary
+    explicit = _write_wordlevel_tokenizer(tmp_path / "custom_tok.json")
+    tok2, source2, err2 = tune.resolve_decoder_tokenizer(
+        12345, checkpoint_path=ckpt, tokenizer_path=explicit)
+    assert err2 is None and tok2 is not None
+    assert Path(source2) == explicit
+
+    # missing explicit file and unsupported vocab fail gracefully
+    tok3, _, err3 = tune.resolve_decoder_tokenizer(
+        8192, tokenizer_path=tmp_path / "missing.json")
+    assert tok3 is None and "not found" in err3
+    tok4, _, err4 = tune.resolve_decoder_tokenizer(12345)
+    assert tok4 is None and "no decoder tokenizer" in err4
+
+
+def test_decode_generated_tokens_strips_mask_and_eos():
+    dec = FakeDecoderTokenizer()
+    rows = torch.tensor([[2, 1, 3, 0, 0], [0, 1, 0, 0, 0], [4, 0, 2, 3, 0]])
+    texts = tune.decode_generated_tokens(rows, dec, mask_id=1, eos_id=0,
+                                         vocab_size=8192)
+    assert texts == ["hello world", "", "story hello world"]
+
+
+def test_gpt2_evaluator_decoded_text_perplexity_stub_cpu():
+    dec = FakeDecoderTokenizer()
+    gpt2_tok = FakeGpt2Tokenizer(vocab_size=6, out_tokens=(1, 2, 3))
+    gpt2 = FakeGpt2Model(vocab_size=6)
+    evaluator = tune.GPT2Evaluator(
+        gpt2, gpt2_tok, device="cpu", batch_size=2, use_autocast=False,
+        decode_fn=lambda toks: tune.decode_generated_tokens(
+            toks, dec, mask_id=1, eos_id=0, vocab_size=8192))
+    tokens = torch.tensor([[2, 1, 3, 0, 0], [0, 1, 0, 0, 0], [4, 2, 3, 1, 0]])
+    texts = evaluator.decode(tokens)
+    assert texts == ["hello world", "", "story hello world"]
+    non_empty = [t for t in texts if t.strip()]
+    ppls = evaluator.score_texts(non_empty)
+    # uniform logits over 6 tokens -> exp(log 6) = 6 for every scored text
+    assert len(ppls) == 2
+    assert all(math.isfinite(p) for p in ppls)
+    assert ppls == pytest.approx([6.0, 6.0], rel=1e-5)
+    # <2-token texts stay NaN without touching the model
+    calls = gpt2.calls
+    short = evaluator.score_texts([""])
+    assert math.isnan(short[0])
+    assert gpt2.calls == calls
+    # truncation to max_length: 1 token after truncation -> NaN
+    evaluator.max_length = 1
+    assert math.isnan(evaluator.score_texts(["hello world"])[0])
+
+
+def test_run_tuning_decoded_text_mode_records_eval_mode(tmp_path, monkeypatch):
+    model = Toy(64)
+    gpt2 = FakeGpt2Model(vocab_size=6)
+    gpt2_tok = FakeGpt2Tokenizer(vocab_size=6, out_tokens=(1, 2, 3))
+    dec = FakeDecoderTokenizer({i: f"w{i}" for i in range(2, 64)})
+    monkeypatch.setattr(tune, "load_eval_model", lambda *a, **k: (gpt2, gpt2_tok))
+    monkeypatch.setattr(tune, "resolve_decoder_tokenizer",
+                        lambda *a, **k: (dec, "fake_tok.json", None))
+    out_dir = tmp_path / "decoded_run"
+    payload = tune.run_tuning(
+        model=model,
+        checkpoint_meta={"source": "runs/train/ts_cont/last.pt",
+                         "resolved_path": str(tmp_path / "runs/train/ts_cont/last.pt"),
+                         "vocab_size": 8192, "mask_id": 1},
+        configs=[{"sampler": "mdlm", "nucleus_p": 0.9}],
+        steps=4, n_samples=2, batch_size=2, out_dir=out_dir, device=DEV,
+        eval_model="gpt2", mask_id=1, length=16, print_table=False,
+        save_samples=True)
+    assert payload["eval_status"] == "ok"
+    assert payload["eval_mode"] == "decoded_text"
+    assert payload["eval_tokenizer"] == "fake_tok.json"
+    row = payload["results"][0]
+    assert row["gen_ppl_status"] == "ok"
+    assert row["gen_ppl_mean"] == pytest.approx(6.0, rel=1e-5)
+    # samples preview uses decoded-text decode_fn (not GPT-2 token ids)
+    preview = (out_dir / "samples_preview.txt").read_text(encoding="utf-8")
+    assert "===== mdlm" in preview
+
+
+def test_run_tuning_skips_when_no_tokenizer_for_non_gpt2_vocab(tmp_path, monkeypatch):
+    model = Toy(64)
+    def _boom(*a, **k):
+        raise AssertionError("AR model must not be loaded when tokenizer is missing")
+    monkeypatch.setattr(tune, "load_eval_model", _boom)
+    payload = tune.run_tuning(
+        model=model,
+        checkpoint_meta={"source": "mystery/last.pt", "vocab_size": 12345,
+                         "mask_id": MASK_ID},
+        configs=[{"sampler": "mdlm", "nucleus_p": 0.9}],
+        steps=4, n_samples=2, batch_size=2, out_dir=tmp_path / "skip_run",
+        device=DEV, eval_model="gpt2", length=16, print_table=False)
+    assert payload["eval_status"].startswith("skipped:")
+    assert "no decoder tokenizer" in payload["eval_status"]
+    assert payload["eval_mode"] == "disabled"
+    row = payload["results"][0]
+    assert row["gen_ppl_mean"] is None
+    assert row["gen_ppl_status"] == "disabled"
+    # explicit missing --tokenizer path also skips gracefully
+    payload2 = tune.run_tuning(
+        model=model,
+        checkpoint_meta={"source": "x", "vocab_size": 8192, "mask_id": 1},
+        configs=[{"sampler": "mdlm", "nucleus_p": 0.9}],
+        steps=4, n_samples=2, batch_size=2, out_dir=tmp_path / "skip_run2",
+        device=DEV, eval_model="gpt2", mask_id=1, length=16, print_table=False,
+        tokenizer=str(tmp_path / "nope.json"))
+    # either skipped (repo tokenizer absent) or ok (repo tokenizer present)
+    assert payload2["eval_mode"] in ("disabled", "decoded_text")
+    if payload2["eval_mode"] == "disabled":
+        assert payload2["eval_status"].startswith("skipped:")
+
+
+def test_cli_tokenizer_flag_default_and_parse():
+    parser = tune.build_parser()
+    assert parser.parse_args([]).tokenizer is None
+    assert parser.parse_args(["--tokenizer", "tok.json"]).tokenizer == "tok.json"
