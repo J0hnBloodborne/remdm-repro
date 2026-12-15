@@ -76,6 +76,8 @@
             <button type="button" class="preset-btn" data-preset="fp64-vs-bf16">fp64 vs bf16</button>
             <button type="button" class="preset-btn" data-preset="cont-vs-nocarry">ts_cont vs ts_disc_nocarry</button>
             <button type="button" class="preset-btn" data-preset="middle-infill">Middle Infill</button>
+            <button type="button" class="preset-btn" data-preset="owt-diff-vs-ar">Diffusion vs AR (170M vs 124M)</button>
+            <button type="button" class="preset-btn" data-preset="ts-diff-vs-ar">TinyStories: MDLM vs AR</button>
           </div>
         </div>
 
@@ -228,6 +230,7 @@
             <span class="field-label">End text (pinned at suffix)</span>
             <textarea id="ctrl-end" rows="2" placeholder="Optional ending for middle infilling..."></textarea>
           </label>
+          <div id="ar-suffix-note" class="ar-suffix-note" hidden></div>
           <div id="budget-line" class="budget-line" role="status" aria-live="polite"></div>
         </div>
 
@@ -266,7 +269,11 @@
         <div id="panes-grid" class="panes-grid is-compare">
           <article class="diff-pane" id="pane-left">
             <header class="pane-header">
-              <span id="pane-left-title" class="pane-title">Left</span>
+              <div class="pane-head">
+                <span id="pane-left-title" class="pane-title">Left</span>
+                <span class="paradigm-badge" id="pane-left-paradigm" hidden></span>
+                <span class="pane-tag" id="pane-left-prefix-tag" title="This pane ignores ending text" hidden>prefix-only</span>
+              </div>
               <div id="pane-left-stats" class="pane-stats"></div>
             </header>
             <div id="pane-left-canvas" class="token-canvas" tabindex="0" aria-label="Left sequence canvas"></div>
@@ -274,7 +281,11 @@
 
           <article class="diff-pane" id="pane-right">
             <header class="pane-header">
-              <span id="pane-right-title" class="pane-title">Right</span>
+              <div class="pane-head">
+                <span id="pane-right-title" class="pane-title">Right</span>
+                <span class="paradigm-badge" id="pane-right-paradigm" hidden></span>
+                <span class="pane-tag" id="pane-right-prefix-tag" title="This pane ignores ending text" hidden>prefix-only</span>
+              </div>
               <div id="pane-right-stats" class="pane-stats"></div>
             </header>
             <div id="pane-right-canvas" class="token-canvas" tabindex="0" aria-label="Right sequence canvas"></div>

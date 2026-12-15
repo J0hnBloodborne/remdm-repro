@@ -7,11 +7,13 @@ Usage:
   python demo.py --record-replays         # generate 3 GPU replays in demo_ui/replays/
 """
 import argparse
+import asyncio
 import csv
 import gc
 import itertools
 import json
 import math
+import os
 import re
 import threading
 import time
@@ -55,6 +57,7 @@ MODEL_SPECS = {
         "id": "ts_cont",
         "label": "TinyStories (36.9M)",
         "params": "36.9M",
+        "paradigm": "diffusion",
         "lengths": [256],
         "default_length": 256,
         "default_steps": 256,
@@ -66,12 +69,51 @@ MODEL_SPECS = {
         "id": "mdlm-owt",
         "label": "MDLM OpenWebText (169.6M)",
         "params": "169.6M",
+        "paradigm": "diffusion",
         "lengths": [256, 512, 1024],
         "default_length": 256,
         "default_steps": 256,
         "bos_id": 50256,
         "eos_id": 50256,
         "mask_id": model_mod.MASK_ID,
+    },
+    "gpt2-ar": {
+        "id": "gpt2-ar",
+        "label": "GPT-2 Small AR (124.4M)",
+        "short_label": "gpt2-ar",
+        "params": "124.4M",
+        "paradigm": "ar",
+        "kind": "hf-ar",
+        "repo_id": "openai-community/gpt2",
+        "vocab": 50257,
+        "mask_id": None,
+        "bos_id": 50256,
+        "eos_id": 50256,
+        "lengths": [256, 512, 1024],
+        "default_length": 256,
+        "default_steps": 256,
+        "tokenizer": "gpt2",
+        "objective": "Autoregressive (GPT-2)",
+        "available": True,
+    },
+    "ts-ar": {
+        "id": "ts-ar",
+        "label": "TinyStories-33M AR (33.4M)",
+        "short_label": "ts-ar",
+        "params": "33.4M",
+        "paradigm": "ar",
+        "kind": "hf-ar",
+        "repo_id": "roneneldan/TinyStories-33M",
+        "vocab": 50257,
+        "mask_id": None,
+        "bos_id": 50256,
+        "eos_id": 50256,
+        "lengths": [256, 512],
+        "default_length": 256,
+        "default_steps": 256,
+        "tokenizer": "gpt2",
+        "objective": "Autoregressive (TinyStories)",
+        "available": True,
     },
 }
 
@@ -483,8 +525,9 @@ def build_fixed_tensors(
         return None
 
     spec = spec or MODEL_SPECS[model_name]
-    bos_id = spec["bos_id"]
-    mask_id = spec["mask_id"]
+    bos_id = int(spec["bos_id"])
+    mask_id = spec.get("mask_id")
+    mask_id = -1 if mask_id is None else int(mask_id)
 
     start_ids = ([bos_id] + tok.encode(start_clean)) if start_clean else []
     end_ids = tok.encode(" " + end_clean) if end_clean else []
@@ -671,6 +714,7 @@ def _entry_defaults(name: str, entry: dict) -> dict:
     entry.setdefault("custom", False)
     entry.setdefault("cached", None)
     entry.setdefault("kind", "custom")
+    entry.setdefault("paradigm", "diffusion")
     return entry
 
 
@@ -699,7 +743,7 @@ def _parse_extra_checkpoints(extra) -> list[tuple[str, str]]:
 class ModelManager:
     """Keeps at most one model loaded on CUDA and caches tokenizers."""
 
-    def __init__(self, runs_dir: Path, gpu_mode: bool, extra_checkpoints=None):
+    def __init__(self, runs_dir: Path, gpu_mode: bool, extra_checkpoints=None, extra_ar_models=None):
         self.runs_dir = Path(runs_dir)
         self.cuda_available = torch.cuda.is_available()
         self.gpu_mode = bool(gpu_mode and self.cuda_available)
@@ -713,8 +757,10 @@ class ModelManager:
         self._registry: dict | None = None
         self._registry_sig = None
         self.extra_checkpoints = _parse_extra_checkpoints(extra_checkpoints)
+        self.extra_ar_models = _parse_extra_checkpoints(extra_ar_models)
         self.run_lock = threading.Lock()
         self.cancel_event = threading.Event()
+        self._active_cancel: threading.Event | None = None
 
     # ------------------------------------------------------------------
     # Dynamic checkpoint registry
@@ -760,6 +806,12 @@ class ModelManager:
                 items.append((name, str(path), st.st_mtime_ns, st.st_size))
             except OSError:
                 items.append((name, str(path), None, None))
+        for name, target in self.extra_ar_models:
+            try:
+                st = Path(target).stat()
+                items.append(("ar", name, str(target), st.st_mtime_ns, st.st_size))
+            except OSError:
+                items.append(("ar", name, str(target), None, None))
         tok_path = self.runs_dir / "data" / "tinystories_bpe8k.json"
         try:
             st = tok_path.stat()
@@ -780,12 +832,29 @@ class ModelManager:
         except Exception:
             return False
 
+    def _hf_ar_cached(self, repo_id: str) -> bool:
+        """True if a causal-LM repo has weights mirrored in the local HF cache."""
+        try:
+            from huggingface_hub import hf_hub_download
+        except Exception:
+            return False
+        for fname in ("model.safetensors", "pytorch_model.bin"):
+            try:
+                hf_hub_download(repo_id, fname, local_files_only=True)
+                return True
+            except Exception:
+                continue
+        return False
+
     def _build_registry(self) -> dict:
         reg: dict[str, dict] = {}
         ts_tok = self.runs_dir / "data" / "tinystories_bpe8k.json"
         for name, spec in MODEL_SPECS.items():
             entry = _entry_defaults(name, spec)
-            if name == "ts_cont":
+            if entry.get("paradigm") == "ar":
+                entry["cached"] = self._hf_ar_cached(str(entry.get("repo_id") or ""))
+                entry["available"] = True
+            elif name == "ts_cont":
                 entry["kind"] = "tinystories"
                 entry["tokenizer"] = "tinystories"
                 entry["vocab"] = train_mod.VOCAB
@@ -851,6 +920,8 @@ class ModelManager:
 
         for name, path in self.extra_checkpoints:
             reg[name] = self._custom_entry(name, Path(path))
+        for name, target in self.extra_ar_models:
+            reg[name] = self._extra_ar_entry(name, target)
         return reg
 
     def _custom_entry(self, name: str, path: Path) -> dict:
@@ -923,6 +994,94 @@ class ModelManager:
             )
         return entry
 
+    def _extra_ar_entry(self, name: str, target: str) -> dict:
+        """Register an extra AR model from a local checkpoint or an HF repo id."""
+        path = Path(target)
+        if path.exists() and path.is_file():
+            entry = _entry_defaults(
+                name,
+                {
+                    "id": name,
+                    "label": f"{name} (AR checkpoint)",
+                    "short_label": name,
+                    "paradigm": "ar",
+                    "custom": True,
+                    "kind": "ar-ckpt",
+                    "path": str(path),
+                    "cached": True,
+                    "mask_id": None,
+                    "bos_id": 50256,
+                    "eos_id": 50256,
+                    "tokenizer": "gpt2",
+                    "lengths": [256, 512, 1024],
+                    "default_length": 256,
+                    "default_steps": 256,
+                    "available": True,
+                },
+            )
+            header = {"step": None, "args": None, "ok": False}
+            arch = {"vocab": None, "params": None}
+            try:
+                if path.suffix.lower() == ".safetensors":
+                    arch = _infer_arch(_safetensors_shapes(path))
+                else:
+                    header = _checkpoint_header(path)
+                    state = None
+                    try:
+                        state = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+                    except Exception:
+                        try:
+                            state = torch.load(path, map_location="cpu", weights_only=False)
+                        except Exception:
+                            state = None
+                    if isinstance(state, dict):
+                        sd = state.get("model") or state.get("state_dict") or state
+                        shapes = {}
+                        if isinstance(sd, dict):
+                            shapes = {
+                                k: list(v.shape) for k, v in sd.items() if hasattr(v, "shape")
+                            }
+                        del sd
+                        arch = _infer_arch(shapes)
+                    del state
+            except Exception:
+                pass
+            vocab = arch.get("vocab") or 50257
+            args = header.get("args")
+            entry["arch"] = arch
+            entry["vocab"] = int(vocab)
+            entry["params"] = _params_label(arch.get("params"))
+            entry["step"] = header.get("step")
+            entry["objective"] = str(
+                _arg(args, "objective", None) or "Autoregressive (checkpoint)"
+            )
+            entry["available"] = True
+            entry["unavailable_reason"] = None
+            return entry
+
+        return _entry_defaults(
+            name,
+            {
+                "id": name,
+                "label": f"{name} (AR)",
+                "short_label": name,
+                "paradigm": "ar",
+                "custom": True,
+                "kind": "hf-ar",
+                "repo_id": target,
+                "tokenizer": target,
+                "mask_id": None,
+                "bos_id": 50256,
+                "eos_id": 50256,
+                "lengths": [256, 512, 1024],
+                "default_length": 256,
+                "default_steps": 256,
+                "cached": self._hf_ar_cached(target),
+                "available": True,
+                "objective": f"Autoregressive ({target})",
+            },
+        )
+
     def ensure_available(self, model_name: str) -> dict:
         """Raise an actionable HTTP error before any SSE stream is opened."""
         reg = self.registry()
@@ -960,11 +1119,26 @@ class ModelManager:
             else:
                 from transformers import AutoTokenizer
 
-                try:
-                    raw = AutoTokenizer.from_pretrained("gpt2", local_files_only=True)
-                except OSError:
-                    raw = AutoTokenizer.from_pretrained("gpt2")
-                adapter = TokenizerAdapter("mdlm-owt", raw, eos_id=int(entry.get("eos_id", 50256)))
+                if entry.get("tokenizer") == "gpt2":
+                    hf_tok_id = "gpt2"
+                else:
+                    hf_tok_id = str(entry.get("tokenizer") or "gpt2")
+                candidates = [hf_tok_id]
+                if hf_tok_id == "gpt2":
+                    candidates.append("openai-community/gpt2")
+                raw = None
+                for candidate in candidates:
+                    try:
+                        raw = AutoTokenizer.from_pretrained(candidate, local_files_only=True)
+                        break
+                    except Exception:
+                        continue
+                if raw is None:
+                    raw = AutoTokenizer.from_pretrained(hf_tok_id)
+                eos_id = getattr(raw, "eos_token_id", None)
+                if eos_id is None:
+                    eos_id = int(entry.get("eos_id", 50256))
+                adapter = TokenizerAdapter("mdlm-owt", raw, eos_id=int(eos_id))
             self._tokenizers[model_name] = adapter
             return adapter
 
@@ -1019,6 +1193,27 @@ class ModelManager:
                 m = m.to(device).eval()
             except Exception:
                 m = model_mod.load_mdlm_owt(device=device)
+        elif kind == "hf-ar":
+            os.environ.setdefault("DISABLE_SAFETENSORS_CONVERSION", "1")
+            from transformers import AutoModelForCausalLM
+
+            repo_id = str(entry.get("repo_id") or entry.get("tokenizer") or model_name)
+            try:
+                m = AutoModelForCausalLM.from_pretrained(repo_id, local_files_only=True)
+            except Exception:
+                m = AutoModelForCausalLM.from_pretrained(repo_id)
+            m = m.to(device).eval()
+        elif kind == "ar-ckpt":
+            ckpt_path = Path(entry["path"])
+            m = None
+            loader = getattr(model_mod, "load_lightning_ckpt", None)
+            if callable(loader):
+                try:
+                    m = loader(str(ckpt_path), causal=True, device=device)
+                except Exception:
+                    m = None
+            if m is None:
+                m = self._load_custom_checkpoint(entry, device, causal=True)
         else:
             m = self._load_custom_checkpoint(entry, device)
 
@@ -1026,7 +1221,7 @@ class ModelManager:
         self.loaded_model_name = model_name
         return m
 
-    def _load_custom_checkpoint(self, entry: dict, device: str):
+    def _load_custom_checkpoint(self, entry: dict, device: str, causal: bool | None = None):
         """Load an arbitrary local .safetensors / .pt / .ckpt MDLM checkpoint."""
         path = Path(entry["path"])
         delegate = getattr(model_mod, "load_checkpoint", None)
@@ -1066,7 +1261,7 @@ class ModelManager:
             n_blocks=int(arch.get("n_blocks") or 12),
             n_heads=int(arch.get("n_heads") or 12),
             cond_dim=int(arch.get("cond_dim") or 128),
-            causal=bool(arch.get("causal", False)),
+            causal=bool(arch.get("causal", False)) if causal is None else bool(causal),
         )
         net.load_state_dict(sd, strict=True)
 
@@ -1086,6 +1281,163 @@ class ModelManager:
         return net.to(device).eval()
 
 
+def iter_sample_ar(
+    net,
+    cfg: SamplerConfig,
+    gen: torch.Generator,
+    *,
+    device: str,
+    bos_id: int = 50256,
+    fixed=None,
+    cancel_event=None,
+):
+    """Autoregressive streaming generator with the same event schema as iter_sample."""
+    L = int(cfg.length)
+    T = max(1, int(cfg.steps))
+    init_ids = None
+    P = 0
+    if fixed is not None:
+        init_ids, fixed_mask = fixed
+        mask_bool = fixed_mask.bool()
+        while P < L and bool(mask_bool[P].item()):
+            P += 1
+        P = min(P, L)
+
+    x = torch.full((L,), -1, dtype=torch.long, device=device)
+    if P > 0 and init_ids is not None:
+        x[:P] = init_ids[:P].to(device=device, dtype=torch.long)
+    N = L - P
+
+    def _accepts_kv(model) -> bool:
+        import inspect
+
+        fn = getattr(model, "forward", None) or model
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        if "past_key_values" in params and "use_cache" in params:
+            return True
+        return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    use_kv = _accepts_kv(net)
+    use_autocast = cfg.precision == "bf16-official" and str(device).startswith("cuda")
+
+    def _run(fn):
+        with torch.inference_mode():
+            if use_autocast:
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    return fn()
+            return fn()
+
+    def _sample_token(logits):
+        if cfg.precision == "fp64":
+            work = logits.to(torch.float64)
+        else:
+            work = logits.to(torch.float32)
+        work = torch.nan_to_num(work, nan=-1e9, posinf=1e4, neginf=-1e9)
+        probs = torch.softmax(work, dim=-1)
+        if cfg.nucleus_p < 1.0:
+            order = torch.argsort(probs, descending=True)
+            sorted_probs = probs[order]
+            cum = torch.cumsum(sorted_probs, dim=-1)
+            keep = torch.ones_like(sorted_probs, dtype=torch.bool)
+            if sorted_probs.numel() > 1:
+                keep[1:] = cum[:-1] <= float(cfg.nucleus_p)
+            filtered_sorted = torch.where(keep, sorted_probs, torch.zeros_like(sorted_probs))
+            total = filtered_sorted.sum()
+            if float(total.item()) > 0.0:
+                filtered_sorted = filtered_sorted / total
+            probs = torch.zeros_like(probs)
+            probs.scatter_(0, order, filtered_sorted)
+        u = torch.rand((), generator=gen, device=probs.device, dtype=probs.dtype)
+        cdf = torch.cumsum(probs, dim=-1)
+        if float(cdf[-1].item()) > 0.0:
+            cdf = cdf / cdf[-1]
+        idx = torch.searchsorted(cdf, u.reshape(1), right=True).reshape(-1)[0]
+        tok_id = int(idx.clamp(max=probs.numel() - 1).item())
+        raw_conf = float(probs[tok_id].clamp(0.0, 1.0).item())
+        conf = raw_conf if math.isfinite(raw_conf) else 0.0
+        return tok_id, conf
+
+    past = None
+    next_logits = None
+    kv_ready = False
+    nfe = 0
+    generated = 0
+
+    def _generate_one():
+        nonlocal past, next_logits, kv_ready, nfe
+        pos = P + generated
+        if use_kv:
+            if not kv_ready:
+                if P > 0:
+                    prefill_ids = x[:P].unsqueeze(0)
+                else:
+                    prefill_ids = torch.tensor([[int(bos_id)]], dtype=torch.long, device=device)
+                out = _run(lambda: net(input_ids=prefill_ids, past_key_values=None, use_cache=True))
+                nfe += 1
+                past = getattr(out, "past_key_values", None)
+                next_logits = out.logits[0, -1, :]
+                kv_ready = True
+            tok_id, conf = _sample_token(next_logits)
+            x[pos] = tok_id
+            if pos + 1 < L:
+                tok_tensor = torch.tensor([[tok_id]], dtype=torch.long, device=device)
+                out = _run(lambda: net(input_ids=tok_tensor, past_key_values=past, use_cache=True))
+                nfe += 1
+                past = getattr(out, "past_key_values", past)
+                next_logits = out.logits[0, -1, :]
+        else:
+            if P == 0 and pos == 0:
+                context = torch.tensor([[int(bos_id)]], dtype=torch.long, device=device)
+            elif P == 0:
+                bos = torch.tensor([[int(bos_id)]], dtype=torch.long, device=device)
+                context = torch.cat([bos, x[:pos].unsqueeze(0)], dim=1)
+            else:
+                context = x[:pos].unsqueeze(0)
+
+            def _no_cache_forward():
+                try:
+                    return net(context, torch.zeros(1, device=device))
+                except TypeError:
+                    return net(context)
+
+            out = _run(_no_cache_forward)
+            logits = out.logits if hasattr(out, "logits") else out
+            next_logits = logits[0, -1, :]
+            nfe += 1
+            tok_id, conf = _sample_token(next_logits)
+            x[pos] = tok_id
+        return pos, tok_id, conf
+
+    for s in range(1, T + 1):
+        target = N if s == T else int(round(s * N / T))
+        unmasked_list = []
+        unmasked_confs = []
+        cancelled = False
+        while generated < target:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            pos, tok_id, conf = _generate_one()
+            generated += 1
+            unmasked_list.append((int(pos), int(tok_id)))
+            unmasked_confs.append(float(conf))
+        yield {
+            "step": s,
+            "t": max(0.0, 1.0 - s / T),
+            "x": x.clone(),
+            "unmasked": unmasked_list,
+            "unmasked_conf": unmasked_confs,
+            "remasked": [],
+            "nfe": nfe,
+            "masked": N - generated,
+        }
+        if cancelled:
+            break
+
+
 def _validate_repredict(pane: dict, name: str) -> dict:
     """Validate the optional ReMDM-repredict knobs (only used when the sampler exists)."""
     try:
@@ -1103,9 +1455,48 @@ def _validate_repredict(pane: dict, name: str) -> dict:
     return {"repredict_every": every, "repredict_frac": frac, "repredict_temp": temp}
 
 
-def _validate_pane(pane: dict, name: str, steps: int, length: int) -> tuple[dict, SamplerConfig]:
+def _validate_pane(
+    pane: dict, name: str, steps: int, length: int, paradigm: str = "diffusion"
+) -> tuple[dict, SamplerConfig]:
     if not isinstance(pane, dict):
         raise HTTPException(status_code=400, detail=f"Invalid {name} sampler config.")
+    paradigm = paradigm or "diffusion"
+    if paradigm == "ar":
+        sampler = pane.get("sampler") or "ar"
+        if sampler != "ar" and sampler not in SAMPLERS:
+            raise HTTPException(status_code=400, detail=f"Unknown {name} sampler: {sampler}")
+        precision = pane.get("precision", "fp64")
+        if precision not in VALID_PRECISIONS:
+            raise HTTPException(status_code=400, detail=f"Invalid {name} precision: {precision}")
+        try:
+            nucleus_p = float(pane.get("nucleus_p", 0.9))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid numeric parameter in {name}: {exc}")
+        if not (0.0 < nucleus_p <= 1.0):
+            raise HTTPException(status_code=400, detail=f"{name}.nucleus_p must be in (0, 1].")
+        clean = {
+            "sampler": "ar",
+            "paradigm": "ar",
+            "eta": 0.0,
+            "nucleus_p": nucleus_p,
+            "precision": precision,
+            "t_on": 0.55,
+            "t_off": 0.05,
+            "alpha_on": 0.9,
+        }
+        cfg = SamplerConfig(
+            sampler="ar",
+            steps=steps,
+            nucleus_p=nucleus_p,
+            eta=0.0,
+            t_on=0.55,
+            t_off=0.05,
+            alpha_on=0.9,
+            length=length,
+            precision=precision,
+        )
+        return clean, cfg
+
     sampler = pane.get("sampler", "mdlm")
     if sampler not in SAMPLERS:
         raise HTTPException(status_code=400, detail=f"Unknown {name} sampler: {sampler}")
@@ -1131,6 +1522,7 @@ def _validate_pane(pane: dict, name: str, steps: int, length: int) -> tuple[dict
 
     clean = {
         "sampler": sampler,
+        "paradigm": "diffusion",
         "eta": eta,
         "nucleus_p": nucleus_p,
         "precision": precision,
@@ -1245,14 +1637,24 @@ def _validate_stream_payload(payload: dict, mgr: ModelManager) -> StreamPlan:
         raise HTTPException(status_code=400, detail="steps must be between 32 and 1024.")
 
     left_meta, left_cfg = _validate_pane(
-        payload.get("left") or {"sampler": "mdlm"}, "left", steps, length
+        payload.get("left") or {"sampler": "mdlm"},
+        "left",
+        steps,
+        length,
+        paradigm=left_entry.get("paradigm", "diffusion"),
     )
     right_meta, right_cfg = (None, None)
     if mode == "compare":
         right_raw = payload.get("right")
         if not right_raw:
             raise HTTPException(status_code=400, detail="right sampler config is required in compare mode.")
-        right_meta, right_cfg = _validate_pane(right_raw, "right", steps, length)
+        right_meta, right_cfg = _validate_pane(
+            right_raw,
+            "right",
+            steps,
+            length,
+            paradigm=right_entry.get("paradigm", "diffusion"),
+        )
 
     start_text = str(payload.get("start_text", "") or "")
     end_text = str(payload.get("end_text", "") or "")
@@ -1264,17 +1666,27 @@ def _validate_stream_payload(payload: dict, mgr: ModelManager) -> StreamPlan:
             continue
         try:
             tok = mgr.get_tokenizer(name)
-            fixed_info = build_fixed_tensors(tok, name, length, start_text, end_text, spec=entry)
+            pane_end = "" if entry.get("paradigm") == "ar" else end_text
+            fixed_info = build_fixed_tensors(tok, name, length, start_text, pane_end, spec=entry)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
-        except (RuntimeError, ImportError) as exc:
-            raise HTTPException(status_code=503, detail=str(exc))
+        except (RuntimeError, ImportError, OSError) as exc:
+            raise HTTPException(status_code=503, detail=_sanitize_error_message(str(exc)))
         tokenizers[name] = tok
         fixed[name] = fixed_info
 
     left_meta["model"] = left_model
     if right_meta is not None:
         right_meta["model"] = right_model
+
+    ar_suffix_ignored = False
+    if end_text.strip():
+        if left_entry.get("paradigm") == "ar":
+            left_meta["ar_suffix_ignored"] = True
+            ar_suffix_ignored = True
+        if right_entry is not None and right_entry.get("paradigm") == "ar":
+            right_meta["ar_suffix_ignored"] = True
+            ar_suffix_ignored = True
 
     meta = {
         "mode": mode,
@@ -1284,12 +1696,35 @@ def _validate_stream_payload(payload: dict, mgr: ModelManager) -> StreamPlan:
         "seed": seed,
         "start_text": start_text.strip(),
         "end_text": end_text.strip(),
+        "ar_suffix_ignored": ar_suffix_ignored,
         "left": left_meta,
     }
     if right_meta is not None:
         meta["right"] = right_meta
 
     return StreamPlan(meta, left_cfg, right_cfg, tokenizers, fixed)
+
+
+_SSE_KEEPALIVE_S = 2.0
+_PATH_REDACT_RE = re.compile(
+    r"(?:[A-Za-z]:\\[^\s'\",;)]+|/(?:home|Users|root|var|tmp|opt)/[^\s'\",;)]+)"
+)
+
+
+def _sanitize_error_message(msg: str) -> str:
+    """Redact local filesystem paths before returning error text to HTTP/SSE clients."""
+    return _PATH_REDACT_RE.sub("<path>", str(msg))
+
+
+class _CombinedCancel:
+    """Checks both a per-run cancel event and the manager-level cancel event."""
+
+    def __init__(self, run_ev: threading.Event, mgr_ev: threading.Event):
+        self._run_ev = run_ev
+        self._mgr_ev = mgr_ev
+
+    def is_set(self) -> bool:
+        return self._run_ev.is_set() or self._mgr_ev.is_set()
 
 
 def _sse(event: str, data: dict) -> str:
@@ -1362,6 +1797,7 @@ def create_app(
     runs_dir: Path = DEFAULT_RUNS_DIR,
     ui_dir: Path = DEFAULT_UI_DIR,
     extra_checkpoints=None,
+    extra_ar_models=None,
 ) -> FastAPI:
     runs_dir = Path(runs_dir)
     ui_dir = Path(ui_dir)
@@ -1370,6 +1806,7 @@ def create_app(
         runs_dir=runs_dir,
         gpu_mode=effective_gpu,
         extra_checkpoints=extra_checkpoints,
+        extra_ar_models=extra_ar_models,
     )
 
     app = FastAPI(title="ReMDM Lab", docs_url=None, redoc_url=None)
@@ -1437,6 +1874,9 @@ def create_app(
 
     @app.post("/api/stop")
     def api_stop():
+        active = mgr._active_cancel
+        if active is not None:
+            active.set()
         mgr.cancel_event.set()
         return {"ok": True}
 
@@ -1463,13 +1903,17 @@ def create_app(
 
         try:
             tok = mgr.get_tokenizer(model_name)
-        except (RuntimeError, ValueError, ImportError) as exc:
-            raise HTTPException(status_code=503, detail=str(exc))
+        except (RuntimeError, ValueError, ImportError, OSError) as exc:
+            raise HTTPException(status_code=503, detail=_sanitize_error_message(str(exc)))
 
         start_clean = str(payload.get("start_text", "") or "").strip()
         end_clean = str(payload.get("end_text", "") or "").strip()
         start_ids = ([int(entry["bos_id"])] + tok.encode(start_clean)) if start_clean else []
-        end_ids = tok.encode(" " + end_clean) if end_clean else []
+        ar_suffix_ignored = bool(entry.get("paradigm") == "ar" and end_clean)
+        if ar_suffix_ignored:
+            end_ids = []
+        else:
+            end_ids = tok.encode(" " + end_clean) if end_clean else []
         used = len(start_ids) + len(end_ids)
         max_allowed = max(0, length - 8)
         ok = used <= max_allowed
@@ -1481,6 +1925,8 @@ def create_app(
                 f"for length {length}."
             )
         )
+        if ar_suffix_ignored:
+            message += " AR model ignores ending text."
         return {
             "model": model_name,
             "length": length,
@@ -1491,6 +1937,7 @@ def create_app(
             "limit": max_allowed,
             "max_allowed": max_allowed,
             "ok": ok,
+            "ar_suffix_ignored": ar_suffix_ignored,
             "message": message,
         }
 
@@ -1513,9 +1960,29 @@ def create_app(
         if not mgr.run_lock.acquire(blocking=False):
             raise HTTPException(status_code=409, detail="Another generation is already running.")
 
+        run_cancel = threading.Event()
         mgr.cancel_event.clear()
+        mgr._active_cancel = run_cancel
+        cancel_guard = _CombinedCancel(run_cancel, mgr.cancel_event)
+        loop = asyncio.get_running_loop()
+        async_q: asyncio.Queue = asyncio.Queue()
+        stream_end = object()
+        disconnected_event = threading.Event()
 
-        def event_stream():
+        def signal_run_cancel() -> None:
+            run_cancel.set()
+            if mgr._active_cancel is run_cancel:
+                mgr.cancel_event.set()
+
+        def emit(chunk: str) -> None:
+            if disconnected_event.is_set() or loop.is_closed():
+                return
+            try:
+                loop.call_soon_threadsafe(async_q.put_nowait, chunk)
+            except RuntimeError:
+                pass
+
+        def producer() -> None:
             t0 = time.perf_counter()
             try:
                 device = mgr.device
@@ -1540,10 +2007,42 @@ def create_app(
                     init_payload["right_initial_tokens"] = (
                         fixed_right[3] if fixed_right is not None else []
                     )
-                yield _sse("init", init_payload)
+                emit(_sse("init", init_payload))
 
                 def fixed_arg_for(info):
                     return (info[0], info[1]) if info is not None else None
+
+                def load_with_progress(model_name: str, side: str):
+                    if mgr.loaded_model_name != model_name:
+                        emit(
+                            _sse(
+                                "progress",
+                                {"phase": "loading", "side": side, "model": model_name},
+                            )
+                        )
+                    return mgr.load_model(model_name, device=device)
+
+                def make_pane_iter(net, model_name, cfg, gen, info):
+                    entry = registry.get(model_name, {})
+                    fixed_arg = fixed_arg_for(info)
+                    if entry.get("paradigm") == "ar":
+                        return iter_sample_ar(
+                            net,
+                            cfg,
+                            gen,
+                            device=device,
+                            bos_id=int(entry.get("bos_id", 50256)),
+                            fixed=fixed_arg,
+                            cancel_event=cancel_guard,
+                        )
+                    return iter_sample(
+                        net,
+                        cfg,
+                        gen,
+                        device=device,
+                        mask_id=entry.get("mask_id"),
+                        fixed=fixed_arg,
+                    )
 
                 def pane_payload(ev, last, tok):
                     if ev is not None:
@@ -1595,128 +2094,177 @@ def create_app(
                 total_steps = meta["steps"]
 
                 if same_model:
-                    mask_id = registry[left_model]["mask_id"]
-                    net = mgr.load_model(left_model, device=device)
-                    it_left = iter_sample(
-                        net,
-                        plan.left_cfg,
-                        gen_left,
-                        device=device,
-                        mask_id=mask_id,
-                        fixed=fixed_arg_for(fixed_left),
-                    )
-                    if meta["mode"] == "compare":
-                        gen_right = torch.Generator(device).manual_seed(meta["seed"])
-                        it_right = iter_sample(
-                            net,
-                            plan.right_cfg,
-                            gen_right,
-                            device=device,
-                            mask_id=mask_id,
-                            fixed=fixed_arg_for(fixed_right),
-                        )
-                        pair_iter = itertools.zip_longest(it_left, it_right)
+                    net = load_with_progress(left_model, "left")
+                    if cancel_guard.is_set():
+                        cancelled = True
                     else:
-                        pair_iter = ((ev, None) for ev in it_left)
-                    for ev_l, ev_r in pair_iter:
-                        if mgr.cancel_event.is_set():
-                            cancelled = True
-                            break
-                        yield build_step(ev_l, ev_r)
+                        it_left = make_pane_iter(net, left_model, plan.left_cfg, gen_left, fixed_left)
+                        if meta["mode"] == "compare":
+                            gen_right = torch.Generator(device).manual_seed(meta["seed"])
+                            it_right = make_pane_iter(
+                                net, right_model, plan.right_cfg, gen_right, fixed_right
+                            )
+                            pair_iter = itertools.zip_longest(it_left, it_right)
+                        else:
+                            pair_iter = ((ev, None) for ev in it_left)
+                        for ev_l, ev_r in pair_iter:
+                            if cancel_guard.is_set():
+                                cancelled = True
+                                break
+                            emit(build_step(ev_l, ev_r))
                 else:
                     # Two checkpoints: keep peak VRAM at one model by running left
                     # to completion, unloading it, then streaming the right pane.
                     left_events = []
-                    net = mgr.load_model(left_model, device=device)
-                    it_left = iter_sample(
-                        net,
-                        plan.left_cfg,
-                        gen_left,
-                        device=device,
-                        mask_id=registry[left_model]["mask_id"],
-                        fixed=fixed_arg_for(fixed_left),
-                    )
-                    for ev in it_left:
-                        if mgr.cancel_event.is_set():
-                            cancelled = True
-                            break
-                        buffered = dict(ev)
-                        if "x" in buffered and hasattr(buffered["x"], "detach"):
-                            buffered["x"] = buffered["x"].detach().cpu()
-                        left_events.append(buffered)
-                        if ev["step"] % 16 == 0 or ev["step"] >= total_steps:
-                            yield _sse(
-                                "progress",
-                                {
-                                    "phase": "left",
-                                    "model": left_model,
-                                    "step": ev["step"],
-                                    "steps": total_steps,
-                                },
-                            )
-                    mgr.unload_model()
-                    if cancelled or mgr.cancel_event.is_set():
+                    net = load_with_progress(left_model, "left")
+                    if cancel_guard.is_set():
                         cancelled = True
-                        for ev in left_events:
-                            yield build_step(ev, None)
                     else:
-                        gen_right = torch.Generator(device).manual_seed(meta["seed"])
-                        net = mgr.load_model(right_model, device=device)
-                        it_right = iter_sample(
-                            net,
-                            plan.right_cfg,
-                            gen_right,
-                            device=device,
-                            mask_id=registry[right_model]["mask_id"],
-                            fixed=fixed_arg_for(fixed_right),
-                        )
-                        for ev_l, ev_r in itertools.zip_longest(left_events, it_right):
-                            if mgr.cancel_event.is_set():
+                        it_left = make_pane_iter(net, left_model, plan.left_cfg, gen_left, fixed_left)
+                        for ev in it_left:
+                            if cancel_guard.is_set():
                                 cancelled = True
                                 break
-                            yield build_step(ev_l, ev_r)
-                        yield _sse(
-                            "progress",
-                            {
-                                "phase": "done",
-                                "model": right_model,
-                                "step": total_steps,
-                                "steps": total_steps,
-                            },
-                        )
+                            buffered = dict(ev)
+                            if "x" in buffered and hasattr(buffered["x"], "detach"):
+                                buffered["x"] = buffered["x"].detach().cpu()
+                            left_events.append(buffered)
+                            if ev["step"] == 1 or ev["step"] % 8 == 0 or ev["step"] >= total_steps:
+                                emit(
+                                    _sse(
+                                        "progress",
+                                        {
+                                            "phase": "left",
+                                            "model": left_model,
+                                            "step": ev["step"],
+                                            "steps": total_steps,
+                                        },
+                                    )
+                                )
+                    mgr.unload_model()
+                    if cancelled or cancel_guard.is_set():
+                        cancelled = True
+                        if not disconnected_event.is_set():
+                            for ev in left_events:
+                                emit(build_step(ev, None))
+                    else:
+                        gen_right = torch.Generator(device).manual_seed(meta["seed"])
+                        net = load_with_progress(right_model, "right")
+                        if cancel_guard.is_set():
+                            cancelled = True
+                            if not disconnected_event.is_set():
+                                for ev in left_events:
+                                    emit(build_step(ev, None))
+                        else:
+                            it_right = make_pane_iter(
+                                net, right_model, plan.right_cfg, gen_right, fixed_right
+                            )
+                            for ev_l, ev_r in itertools.zip_longest(left_events, it_right):
+                                if cancel_guard.is_set():
+                                    cancelled = True
+                                    break
+                                emit(build_step(ev_l, ev_r))
+                            emit(
+                                _sse(
+                                    "progress",
+                                    {
+                                        "phase": "done",
+                                        "model": right_model,
+                                        "step": total_steps,
+                                        "steps": total_steps,
+                                    },
+                                )
+                            )
 
                 final_info = {}
                 last_left = track["left"]
                 last_right = track["right"]
+
+                def final_entropy(ev):
+                    arr = ev["x"].detach().cpu().numpy()
+                    arr = arr[arr >= 0]
+                    if arr.size == 0:
+                        return 0.0
+                    return round(sequence_entropy(arr), 4)
+
                 if last_left is not None:
                     final_info["left"] = {
                         "nfe": last_left["nfe"],
-                        "entropy": round(sequence_entropy(last_left["x"].cpu().numpy()), 4),
+                        "entropy": final_entropy(last_left),
                         "remasks": track["remasks_left"],
                     }
                 if meta["mode"] == "compare" and last_right is not None:
                     final_info["right"] = {
                         "nfe": last_right["nfe"],
-                        "entropy": round(sequence_entropy(last_right["x"].cpu().numpy()), 4),
+                        "entropy": final_entropy(last_right),
                         "remasks": track["remasks_right"],
                     }
 
-                yield _sse(
-                    "done",
-                    {
-                        "cancelled": cancelled,
-                        "elapsed_s": round(time.perf_counter() - t0, 2),
-                        "final": final_info,
-                    },
+                emit(
+                    _sse(
+                        "done",
+                        {
+                            "cancelled": cancelled,
+                            "elapsed_s": round(time.perf_counter() - t0, 2),
+                            "final": final_info,
+                        },
+                    )
                 )
             except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
-                yield _sse("error", {"message": str(exc)})
+                emit(_sse("error", {"message": _sanitize_error_message(str(exc))}))
             except Exception as exc:
-                yield _sse("error", {"message": f"{type(exc).__name__}: {exc}"})
+                emit(_sse("error", {"message": f"{type(exc).__name__}: {_sanitize_error_message(str(exc))}"}))
             finally:
+                if mgr._active_cancel is run_cancel:
+                    mgr._active_cancel = None
                 mgr.run_lock.release()
+                if not loop.is_closed():
+                    try:
+                        loop.call_soon_threadsafe(async_q.put_nowait, stream_end)
+                    except RuntimeError:
+                        pass
+
+        worker = threading.Thread(target=producer, name="remdm-stream-worker", daemon=True)
+        try:
+            worker.start()
+        except Exception:
+            if mgr._active_cancel is run_cancel:
+                mgr._active_cancel = None
+            mgr.run_lock.release()
+            raise
+
+        async def event_stream():
+            finished = False
+            last_disc_check = time.monotonic()
+            try:
+                while True:
+                    try:
+                        item = await asyncio.wait_for(async_q.get(), timeout=_SSE_KEEPALIVE_S)
+                    except asyncio.TimeoutError:
+                        if await request.is_disconnected():
+                            disconnected_event.set()
+                            signal_run_cancel()
+                            break
+                        yield ": keepalive\n\n"
+                        last_disc_check = time.monotonic()
+                        continue
+                    if item is stream_end:
+                        finished = True
+                        break
+                    now = time.monotonic()
+                    if now - last_disc_check >= 0.25:
+                        last_disc_check = now
+                        if await request.is_disconnected():
+                            disconnected_event.set()
+                            signal_run_cancel()
+                            break
+                    yield item
+            finally:
+                if not finished:
+                    disconnected_event.set()
+                    signal_run_cancel()
 
         return StreamingResponse(
             event_stream(),
@@ -1896,6 +2444,21 @@ def record_preset_replays(runs_dir: Path = DEFAULT_RUNS_DIR, ui_dir: Path = DEFA
     return out_paths
 
 
+def _prewarm_ar_backend() -> None:
+    """Import transformers modeling modules on the main thread before serving.
+
+    Prevents lazy native-DLL loading (e.g. scipy/OpenBLAS via modeling_utils)
+    inside SSE worker threads and disables background safetensors conversion
+    HTTP threads for legacy `.bin` checkpoints.
+    """
+    os.environ.setdefault("DISABLE_SAFETENSORS_CONVERSION", "1")
+    try:
+        import transformers.modeling_utils  # noqa: F401
+        from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: F401
+    except Exception:
+        pass
+
+
 def main():
     ap = argparse.ArgumentParser(description="ReMDM interactive demo server")
     ap.add_argument("--host", default="127.0.0.1")
@@ -1909,6 +2472,13 @@ def main():
         default=[],
         metavar="[NAME=]PATH",
         help="Register an extra local MDLM checkpoint (.safetensors/.pt/.ckpt); repeatable",
+    )
+    ap.add_argument(
+        "--ar-model",
+        action="append",
+        default=[],
+        metavar="[NAME=]MODEL_ID_OR_PATH",
+        help="Register an extra AR model (HF repo id or local AR checkpoint); repeatable",
     )
     args = ap.parse_args()
 
@@ -1924,7 +2494,14 @@ def main():
 
     import uvicorn
 
-    app = create_app(gpu_mode=not args.no_gpu, extra_checkpoints=args.checkpoint)
+    if not args.no_gpu:
+        _prewarm_ar_backend()
+
+    app = create_app(
+        gpu_mode=not args.no_gpu,
+        extra_checkpoints=args.checkpoint,
+        extra_ar_models=args.ar_model,
+    )
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 
