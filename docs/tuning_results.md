@@ -137,6 +137,25 @@ python tune.py --checkpoint mdlm-owt --preset custom --samplers mdlm remdm-loop 
 - Entropy falls by about 0.14 nats against `remdm-loop`, which by itself lowers Gen-PPL. A matched-entropy comparison against an MDLM p sweep is still needed.
 - The probes cover a larger share of tokens at T=1024 (longer phase 2), so this result does not yet carry over to T=1024.
 
+Matched entropy at T=128 (same settings, `--samplers mdlm --nucleus-ps 0.8 0.85`):
+
+| Config | Entropy | Gen-PPL |
+|---|---|---|
+| `mdlm_p0.8` | 5.125 | 23.85 |
+| `mdlm_p0.85` | 5.270 | 32.30 |
+
+MDLM interpolated linearly to each repredict row's entropy gives 31.6 Gen-PPL at 5.258 (repredict every 16: 24.40, 23% lower) and 33.2 at 5.277 (no probes: 24.85, 25% lower).
+
+T=1024 (same settings, `--steps 1024`, one `tune.py` run per config because of RTX 3070 CUDA faults; `remdm-loop` succeeded on the second try):
+
+| Config | Entropy | Gen-PPL | NFE |
+|---|---|---|---|
+| `remdm-loop_p0.9_eta0.02` | 5.253 | 22.63 | 955.5 |
+| `remdm-repredict_p0.9_eta0.02_every0` (no probes) | 5.086 | 13.01 | 953.2 |
+| `remdm-repredict_p0.9_eta0.02` (every 16) | 5.010 | 12.23 | 986.9 |
+
+At T=1024 repredict lowers entropy by 0.17–0.24 nats against `remdm-loop`, to well below human OWT text (5.438). The probes lower both entropy and Gen-PPL further, so these runs cannot separate their effect from cooling. A matched-entropy comparison at T=1024 (for example a `repredict_temp` sweep up to loop's entropy) is still needed.
+
 `python repredict_budget.py` (2 batches of 8, seed 0) measures the sampler internals at the same settings:
 
 | Quantity | Value |
