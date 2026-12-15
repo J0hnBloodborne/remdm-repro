@@ -134,7 +134,7 @@ python tune.py --checkpoint mdlm-owt --preset custom --samplers mdlm remdm-loop 
 | `remdm-repredict_p0.9_eta0.02` (every 16) | 5.258 | 24.40 | 132.0 |
 
 - At T=128 the gain over `remdm-loop` comes from allocating the remask budget by draft surprisal. The probes add little (24.85 to 24.40 Gen-PPL for 4 extra NFE).
-- Entropy falls by about 0.14 nats against `remdm-loop`, which by itself lowers Gen-PPL. A matched-entropy comparison against an MDLM p sweep is still needed.
+- Entropy falls by about 0.14 nats against `remdm-loop`, which by itself lowers Gen-PPL. The matched-entropy comparison below controls for this.
 - The probes cover a larger share of tokens at T=1024 (longer phase 2), so this result does not yet carry over to T=1024.
 
 Matched entropy at T=128 (same settings, `--samplers mdlm --nucleus-ps 0.8 0.85`):
