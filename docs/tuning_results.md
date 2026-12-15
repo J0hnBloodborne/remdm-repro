@@ -116,6 +116,39 @@ done
 - **SUBS (`ts_cont` / `ts_disc`) outperforms no-carry D3PM (`ts_disc_nocarry`):** Continuous and discrete SUBS tie closely at best Gen-PPL (`15.82` vs `15.86`), while dropping carry-over parameterization degrades baseline `mdlm_p0.9` by `+0.76–1.13` PPL — yet `remdm-repredict` recovers almost the entire gap (`16.43`, beating `ts_cont`'s `mdlm_p0.85` of `16.99`).
 - **Decoded-text evaluation unblocks custom vocabularies:** Without `--tokenizer` decoding, custom BPE-8k checkpoints cannot be scored directly by GPT-2 (`vocab=50257`). Re-tokenizing decoded samples via `GPT2Evaluator.score_texts()` makes `tune.py` Pareto selection work out-of-the-box for any custom tokenizer.
 
+## Probe Ablation (`mdlm-owt`, T=128, n=64)
+
+`repredict_every=0` turns the probes off: remasks are then allocated by draft surprisal only (the surprisal of each token when it was placed). RTX 3070, `fp64`, eta = 0.02, per-sequence `gpt2` Gen-PPL.
+
+```bash
+python tune.py --checkpoint mdlm-owt --preset custom --samplers mdlm remdm-loop remdm-repredict \
+    --etas 0.02 --repredict-everys 0 16 --steps 128 --n-samples 64 --batch-size 8 \
+    --out runs/tuning/ablation_every0
+```
+
+| Config | Entropy | Gen-PPL | NFE |
+|---|---|---|---|
+| `mdlm_p0.9` | 5.372 | 45.37 | 127.9 |
+| `remdm-loop_p0.9_eta0.02` | 5.416 | 43.88 | 128.0 |
+| `remdm-repredict_p0.9_eta0.02_every0` (no probes) | 5.277 | 24.85 | 128.0 |
+| `remdm-repredict_p0.9_eta0.02` (every 16) | 5.258 | 24.40 | 132.0 |
+
+- At T=128 the gain over `remdm-loop` comes from allocating the remask budget by draft surprisal. The probes add little (24.85 to 24.40 Gen-PPL for 4 extra NFE).
+- Entropy falls by about 0.14 nats against `remdm-loop`, which by itself lowers Gen-PPL. A matched-entropy comparison against an MDLM p sweep is still needed.
+- The probes cover a larger share of tokens at T=1024 (longer phase 2), so this result does not yet carry over to T=1024.
+
+`python repredict_budget.py` (2 batches of 8, seed 0) measures the sampler internals at the same settings:
+
+| Quantity | Value |
+|---|---|
+| Uniform budget sigma * N_elig per phase-2 step | 18.58 remasks |
+| Expected remasks after clipping at p = 1 | 17.01 (91.5% of budget) |
+| Positions clipped at p = 1 per step | 0.72 |
+| Draft vs probe surprisal at 2,949 probed positions | 1.701 vs 1.532 nats; probe higher at 56.5% |
+| Masked fraction in phase 2 (steps 64, 96, 121) | loop 0.098, 0.100, 0.098; repredict 0.098, 0.089, 0.088 |
+
+Clipping loses 8.5% of the remask budget, so the masked fraction drifts slightly below the loop schedule. Draft surprisal comes from the top-p-renormalized probability and probe surprisal from the full softmax; the difference is small.
+
 ## Tuning Your Own MDLM Checkpoint
 
 `model.load_checkpoint()` and `tune.py` accept any local `.safetensors`, `.pt` / `.pth` (`train.py` wrapper or bare state dict), `.ckpt` (PyTorch Lightning with or without EMA), checkpoint directory, or Hugging Face repo ID:
