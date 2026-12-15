@@ -163,7 +163,27 @@ At T=1024 repredict lowers entropy by 0.17–0.24 nats against `remdm-loop`, to 
 | `remdm-repredict` temp 4 | 5.050 | 15.06 | 988.7 |
 | `remdm-repredict` temp 8 | 5.176 | 18.42 | 988.3 |
 
-Entropy stays near 5.01–5.07 up to temp 4 (the temp 2 and temp 4 rows differ by about the n=64 noise) and moves toward `remdm-loop` only at temp 8. From `remdm-loop` to temp 8, log Gen-PPL falls by 2.7 per nat of entropy, close to the 2.1 per nat of pure cooling (MDLM p 0.85 to 0.8 at T=128). `remdm-loop` cooled to 5.176 at that rate would score about 19.2, against 18.42 for repredict: about 4%, within the resolution of this estimate. At T=1024, most of repredict's Gen-PPL gain is lower entropy. At T=128 the gain at matched entropy is 23–25%. Targeting the remasks helps when the remask budget per token is small; with about 10 remasks per token at T=1024, uniform remasking reaches most errors as well.
+Entropy stays near 5.01–5.07 up to temp 4 and moves toward `remdm-loop` only at temp 8.
+
+`remdm-loop` cooled with a lower nucleus p (`--samplers remdm-loop --nucleus-ps 0.87`, `0.85`, `0.82`, one run each) gives the entropy-matched baseline at T=1024:
+
+| Config | Entropy | Gen-PPL | NFE |
+|---|---|---|---|
+| `remdm-loop_p0.87_eta0.02` | 5.152 | 18.91 | 955.5 |
+| `remdm-loop_p0.85_eta0.02` | 5.045 | 15.44 | 955.5 |
+| `remdm-loop_p0.82_eta0.02` | 4.900 | 13.04 | 955.5 |
+
+Cooled `remdm-loop` interpolated linearly to each repredict row's entropy:
+
+| Repredict config | Entropy | Gen-PPL | Cooled loop | Difference |
+|---|---|---|---|---|
+| no probes, temp 1 | 5.086 | 13.01 | 16.8 | −22% |
+| every 16, temp 1 | 5.010 | 12.23 | 14.9 | −18% |
+| every 16, temp 2 | 5.072 | 13.20 | 16.3 | −19% |
+| every 16, temp 4 | 5.050 | 15.06 | 15.6 | −3% |
+| every 16, temp 8 | 5.176 | 18.42 | 19.8 | −7% |
+
+At the default temp 1, repredict beats entropy-matched `remdm-loop` by 18–22% at T=1024, close to its 23–25% gain over entropy-matched MDLM at T=128. The gain shrinks as the temperature spreads the remasks toward uniform. The temp 2 and temp 4 rows have almost the same entropy but differ by 1.9 Gen-PPL, so differences of about 10% are within the n=64 noise. An earlier estimate in this note (about 4% at T=1024, from the cooling slope of MDLM at T=128) was wrong; the direct measurement above replaces it.
 
 `python repredict_budget.py` (2 batches of 8, seed 0) measures the sampler internals at the same settings:
 
