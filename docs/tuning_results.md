@@ -154,7 +154,16 @@ T=1024 (same settings, `--steps 1024`, one `tune.py` run per config because of R
 | `remdm-repredict_p0.9_eta0.02_every0` (no probes) | 5.086 | 13.01 | 953.2 |
 | `remdm-repredict_p0.9_eta0.02` (every 16) | 5.010 | 12.23 | 986.9 |
 
-At T=1024 repredict lowers entropy by 0.17–0.24 nats against `remdm-loop`, to well below human OWT text (5.438). The probes lower both entropy and Gen-PPL further, so these runs cannot separate their effect from cooling. A matched-entropy comparison at T=1024 (for example a `repredict_temp` sweep up to loop's entropy) is still needed.
+At T=1024 repredict lowers entropy by 0.17–0.24 nats against `remdm-loop`, to well below human OWT text (5.438). The probes lower both entropy and Gen-PPL further, so these runs cannot separate their effect from cooling. Temperature sweep at T=1024 (every 16, `--repredict-temps 2`, `4`, `8`, one run each):
+
+| Config | Entropy | Gen-PPL | NFE |
+|---|---|---|---|
+| `remdm-repredict` temp 1 | 5.010 | 12.23 | 986.9 |
+| `remdm-repredict` temp 2 | 5.072 | 13.20 | 987.2 |
+| `remdm-repredict` temp 4 | 5.050 | 15.06 | 988.7 |
+| `remdm-repredict` temp 8 | 5.176 | 18.42 | 988.3 |
+
+Entropy stays near 5.01–5.07 up to temp 4 (the temp 2 and temp 4 rows differ by about the n=64 noise) and moves toward `remdm-loop` only at temp 8. From `remdm-loop` to temp 8, log Gen-PPL falls by 2.7 per nat of entropy, close to the 2.1 per nat of pure cooling (MDLM p 0.85 to 0.8 at T=128). `remdm-loop` cooled to 5.176 at that rate would score about 19.2, against 18.42 for repredict: about 4%, within the resolution of this estimate. At T=1024, most of repredict's Gen-PPL gain is lower entropy. At T=128 the gain at matched entropy is 23–25%. Targeting the remasks helps when the remask budget per token is small; with about 10 remasks per token at T=1024, uniform remasking reaches most errors as well.
 
 `python repredict_budget.py` (2 batches of 8, seed 0) measures the sampler internals at the same settings:
 
