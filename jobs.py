@@ -70,6 +70,15 @@ _add("remdm-loop_T2048_eta0.02", "diffusion", _cfg("remdm-loop", 2048, eta=0.02)
 _add("mdlm_T2048_p0.85", "diffusion", _cfg("mdlm", 2048, nucleus_p=0.85), 1000)
 LONG = {"mdlm_T2048", "remdm-loop_T2048_eta0.02", "mdlm_T2048_p0.85"}
 
+# remdm-repredict at n = 5,000 (eta = 0.02, probe every 16 steps, tau = 1).
+# At T=128 the entropy-matched baselines are the MDLM p sweep (n = 2,000).
+# At T=1024 repredict's entropy (about 5.01) is below remdm-loop at p = 0.9;
+# the cooled loop at p = 0.85 is the entropy-matched baseline (n = 2,000).
+for T in (128, 1024):
+    _add(f"remdm-repredict_T{T}_eta0.02", "diffusion", _cfg("remdm-repredict", T, eta=0.02), 5000)
+_add("remdm-loop_T1024_eta0.02_p0.85", "diffusion",
+     _cfg("remdm-loop", 1024, eta=0.02, nucleus_p=0.85), 2000)
+
 # Second seed of the T=1024 headline rows (lowest priority; cut first)
 for name in ("mdlm_T1024", "fb_T1024", "remdm-loop_T1024_eta0.02"):
     kind, cfg, n = JOBS[name]
