@@ -97,6 +97,49 @@ This report documents a complete reimplementation, mathematical verification, an
   \item \textbf{From-scratch TinyStories ablation and interactive workbench.} We train three 36.9M-parameter DiTs for 45,000 steps (737M tokens) comparing continuous SUBS, discrete SUBS, and discrete no-carry-over D3PM, and package all models, live streaming, middle infilling, and result figures into a local web workbench (\texttt{demo.py}).
 \end{enumerate}
 
+Table~\ref{tab:claims} lists the claims of Wang et al.~\cite{wang2025remdm} that we test and our verdict on each. We test the OpenWebText text-generation claims only; the paper's other experiments are outside our scope. MAUVE values are at $n=5{,}000$ with \texttt{fp64} top-$p$ unless stated otherwise.
+
+\begin{table}[tb]
+\centering
+\caption{Claims of Wang et al.~\cite{wang2025remdm} tested in this report. \emph{Partly}: the direction holds but the exact values or the stated setting do not.}
+\label{tab:claims}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.27\textwidth} >{\raggedright\arraybackslash}p{0.45\textwidth} l >{\raggedright\arraybackslash}p{0.09\textwidth}@{}}
+\toprule
+Claim & Our evidence & Verdict & Where \\
+\midrule
+Remasking with any valid $\sigma_t$ preserves the MDLM marginal, so a pretrained MDLM runs ReMDM without retraining. &
+Derivation of the validity bound and marginal preservation; every sampler passes chi-square and TV tests against the official update rule ($n=60{,}000$). &
+Reproduced & Sec.~\ref{sec:derivation}, \ref{sec:verify} \\
+\addlinespace[2pt]
+Paper Table~1 entropy and Gen~PPL values. &
+With the official \texttt{bf16} top-$p$ numerics, within $0.012$~nats and $1.5$~Gen~PPL on all four non-FB rows tested. Exact \texttt{fp64} top-$p$ gives $0.13\text{--}0.16$~nats lower entropy on every diffusion row. &
+Reproduced (\texttt{bf16}) & Tab.~\ref{tab:table1} \\
+\addlinespace[2pt]
+Paper Table~1 MAUVE values. &
+Same ranking, but $8\text{--}26\%$ lower on non-FB rows, including AR ($0.700$ vs.\ $0.760$) at matching AR Gen~PPL and entropy. &
+Partly & Tab.~\ref{tab:table1} \\
+\addlinespace[2pt]
+ReMDM beats MDLM and FB at every step budget. &
+MAUVE $0.086$ vs.\ $0.024$/$0.061$ ($T=128$), $0.210$ vs.\ $0.041$/$0.105$ ($T=512$), $0.383$ vs.\ $0.044$/$0.087$ ($T=1{,}024$); the $T=1{,}024$ ranking holds across two seeds. &
+Reproduced & Tab.~\ref{tab:table1} \\
+\addlinespace[2pt]
+ReMDM improves as $T$ grows while MDLM saturates (inference-time scaling). &
+ReMDM $0.086 \to 0.210 \to 0.383$; MDLM $0.024 \to 0.041 \to 0.044$, and MDLM at $T=2{,}048$ stays flat. The ReMDM rows mix \texttt{cap} ($T\le 512$) and \texttt{loop} ($T=1{,}024$), as in the paper. &
+Reproduced & Tab.~\ref{tab:table1}, Fig.~\ref{fig:matched} \\
+\addlinespace[2pt]
+\texttt{ReMDM-cap} with $\eta=0.04$ at $T=512$ (MAUVE $0.350$). &
+$0.210$ under \texttt{fp64}: $\eta=0.04$ lowers entropy too far once top-$p$ works. $\eta=0.02$ scores best ($0.444$ at $n=2{,}000$). &
+Partly & Tab.~\ref{tab:matched} \\
+\addlinespace[2pt]
+FB improves steadily with $T$ (MAUVE $0.243$ at $T=4{,}096$). &
+The released FB formula remasks about once per token at any $T$ (Prop.~\ref{prop:fb}); MAUVE saturates by $T=512$ ($0.061 \to 0.105 \to 0.103\pm 0.016$). We did not run $T=4{,}096$. &
+Not reproduced & Sec.~\ref{sec:table1} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
 \section{Background and Mathematical Derivation}
 
 Let $\mathcal{V}=\{0,\dots,V-1\}$ be a vocabulary with a distinguished absorbing mask token $m\notin\mathcal{V}$, and identify each token $x\in\mathcal{V}\cup\{m\}$ with its one-hot vector $\evec_x\in\mathbb{R}^{V+1}$. Because both MDLM and ReMDM corrupt positions independently conditioned on the clean sequence $x_0$, we present the transition algebra for a single token position and sum log-probabilities across sequence length $L$.
@@ -132,6 +175,7 @@ Because exact marginalization over all unmasking orders $p_\theta(x_0)=\sum_{x_{
 For the log-linear schedule $\alpha_t = 1-(1-\epsilon)t$, the weight simplifies to $-\alpha_t'/(1-\alpha_t) = 1/t$, upweighting rare low-noise masks near $t\to 0$ so every noise level contributes equally. Notice an immediate consequence of carry-over: unmasked positions never enter Eq.~\eqref{eq:mdlm-nelbo}, leaving the network's raw logits on visible tokens untrained. Dropping carry-over (discrete D3PM parameterization, $T>0$) adds an explicit $t=0$ reconstruction term $-\log p_\theta(x_0\mid x_0)$ to keep the NELBO valid.
 
 \subsection{Derivation of the ReMDM Reverse Process and Marginal-Preservation Proof}
+\label{sec:derivation}
 
 Carry-over in Eq.~\eqref{eq:mdlm-posterior} makes every unmasking decision irreversible. ReMDM~\cite{wang2025remdm} relaxes the $x_t\neq m$ branch by allowing an unmasked token to be remasked with probability $\sigma_t\in[0,1]$, and compensates on the $x_t=m$ branch by adjusting the unmask probability $p_{\mathrm{unmask}}(t,s)$:
 \begin{equation}
@@ -233,6 +277,7 @@ Unlike \texttt{remdm-cap} ($2.42$ expected remasks/token already at $T=128, \eta
 \section{Implementation, Verification, and Interactive Workbench}
 
 \subsection{Architecture, Lazy-Caching Sampler, and Evaluation Pipeline}
+\label{sec:verify}
 
 \paragraph{Backbone (\texttt{model.py}).}
 We reimplemented the Diffusion Transformer (DiT)~\cite{peebles2023dit} with GPT-NeoX rotary embeddings (RoPE), float32 bias-free LayerNorm, and adaLN modulation, replacing \texttt{flash-attn} with PyTorch \texttt{scaled\_dot\_product\_attention} so the same code runs on Windows (RTX~3070/3060) and Turing GPUs (Kaggle T4). Parameter names match the official checkpoints with \texttt{strict=True}: \texttt{kuleshov-group/mdlm-owt} has 169,627,218 parameters ($12$ blocks, $d=768$, $12$ heads, $V=50{,}258$, zero time-conditioning); our TinyStories DiT has 36,943,616 parameters ($8$ blocks, $d=512$, $8$ heads, $V=8{,}192$, $L=256$). For the AR baseline (\texttt{ar.ckpt}), causal attention replaces adaLN and EMA shadow weights are copied into the backbone prior to sampling.
@@ -255,6 +300,7 @@ To inspect token-level remasking trajectories and support live demonstration, we
 \section{Experiments and Analysis}
 
 \subsection{Table~1 Reproduction, the \texttt{bf16} Top-$p$ Stall, and Sampling Variance}
+\label{sec:table1}
 
 \begin{table}[t]
 \centering
