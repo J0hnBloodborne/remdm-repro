@@ -78,6 +78,10 @@ for T in (128, 1024):
     _add(f"remdm-repredict_T{T}_eta0.02", "diffusion", _cfg("remdm-repredict", T, eta=0.02), 5000)
 _add("remdm-loop_T1024_eta0.02_p0.85", "diffusion",
      _cfg("remdm-loop", 1024, eta=0.02, nucleus_p=0.85), 2000)
+# At p = 1.0 repredict matches remdm-loop at p = 0.9 in entropy (n = 64 sweep:
+# 5.279 against 5.283), so remdm-loop_T1024_eta0.02 is its baseline (n = 2,000).
+_add("remdm-repredict_T1024_eta0.02_p1.0", "diffusion",
+     _cfg("remdm-repredict", 1024, eta=0.02, nucleus_p=1.0), 2000)
 
 # Second seed of the T=1024 headline rows (lowest priority; cut first)
 for name in ("mdlm_T1024", "fb_T1024", "remdm-loop_T1024_eta0.02"):
