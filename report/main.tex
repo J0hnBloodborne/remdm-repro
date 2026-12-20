@@ -97,7 +97,7 @@ This report documents a complete reimplementation, mathematical verification, an
   \item \textbf{From-scratch TinyStories ablation and interactive workbench.} We train three 36.9M-parameter DiTs for 45,000 steps (737M tokens) comparing continuous SUBS, discrete SUBS, and discrete no-carry-over D3PM, and package all models, live streaming, middle infilling, and result figures into a local web workbench (\texttt{demo.py}).
 \end{enumerate}
 
-Table~\ref{tab:claims} lists the claims of Wang et al.~\cite{wang2025remdm} that we test and our verdict on each. We test the OpenWebText text-generation claims only; the paper's other experiments are outside our scope. MAUVE values are at $n=5{,}000$ with \texttt{fp64} top-$p$ unless stated otherwise.
+Table~\ref{tab:claims} lists the claims of Wang et al.~\cite{wang2025remdm} that we test and our verdict on each. We test the OpenWebText text-generation claims only; the paper's ImageNet (MaskGiT), guided QM9 molecule generation, and LLaDA~8B downstream experiments are outside our scope. MAUVE values are at $n=5{,}000$ with \texttt{fp64} top-$p$ unless stated otherwise.
 
 \begin{table}[tb]
 \centering
