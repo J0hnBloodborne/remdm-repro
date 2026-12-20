@@ -197,6 +197,61 @@ At the default temp 1, repredict beats entropy-matched `remdm-loop` by 18–22% 
 
 Clipping loses 8.5% of the remask budget, so the masked fraction drifts slightly below the loop schedule. Draft surprisal comes from the top-p-renormalized probability and probe surprisal from the full softmax; the difference is small.
 
+## Large-Sample MAUVE for `remdm-repredict`
+
+The n=64 results above use per-sequence GPT-2 Gen PPL. These runs score `remdm-repredict` with the full pipeline (`score.py`: corpus Gen PPL under GPT-2 Large, MAUVE with GPT-2 Large features and 3 k-means seeds). MAUVE depends on n, so compare rows only at the same n. The n=2,000 rows use `--max-shards 50 --min 10` and the first 2,000 of the cached 5,000 human features, so every n=2,000 row has the same reference set.
+
+Defaults: eta = 0.02, probes every 16 steps, frac 0.05, tau = 1, p = 0.9 unless stated.
+
+### n = 5,000 (`runs/scores/summary_repredict_n5000.csv`)
+
+| T | Sampler | Entropy | Gen PPL | MAUVE | NFE |
+|---|---|---|---|---|---|
+| 128 | `remdm-repredict` | 5.263 | 23.59 | 0.093 ± 0.005 | 132 |
+| 128 | `remdm-cap`, eta 0.04 | 5.301 | 31.1 | 0.086 | 128 |
+| 128 | `fb` | | | 0.061 | |
+| 128 | `mdlm` | | | 0.024 | |
+| 1024 | `remdm-repredict` | 5.023 | 11.37 | 0.356 ± 0.006 | 985 |
+| 1024 | `remdm-loop` | 5.245 | 21.8 | 0.383 (two seeds: 0.374 ± 0.009) | 955 |
+
+### n = 2,000
+
+| T | Sampler | Entropy | Gen PPL | MAUVE | NFE |
+|---|---|---|---|---|---|
+| 128 | `remdm-repredict` | 5.261 | 23.50 | 0.305 ± 0.010 | 132 |
+| 128 | `remdm-cap`, eta 0.04 | 5.303 | 31.1 | 0.190 | 128 |
+| 128 | `mdlm`, p 0.85 | 5.246 | 30.06 | 0.122 | 128 |
+| 1024 | `remdm-repredict` | 5.025 | 11.37 | 0.473 ± 0.002 | 985 |
+| 1024 | `remdm-loop`, p 0.85 | 5.081 | 15.14 | 0.372 ± 0.006 | 955 |
+| 1024 | `remdm-repredict`, p 1.0 | 5.272 | 19.22 | 0.568 ± 0.011 | 980 |
+| 1024 | `remdm-loop`, p 0.9 | 5.245 | 21.76 | 0.584 ± 0.017 | 955 |
+
+Sources: `summary_repredict_n2000.csv`, `summary_repredict_p1_n2000.csv` (scored on a Colab L4 with the same cached human features), `summary_first50.csv`, `summary_sweep_n2000.csv`.
+
+### T=1024 entropy-raising sweep (Colab T4, n = 64)
+
+At the default settings `remdm-repredict` cools the samples: entropy 5.02 and Gen PPL 11.4, below both AR (12.0) and human text (14.7). This sweep raised its entropy toward `remdm-loop` at p = 0.9. On a T4 the backbone runs in fp16, so the loop baseline was rerun on the same T4.
+
+| Config | Entropy | Gen PPL | Cooled loop at same entropy | Change |
+|---|---|---|---|---|
+| repredict eta 0.01 | 5.095 | 13.86 | 17.1 | -19% |
+| repredict eta 0.005 | 5.103 | 15.46 | 17.3 | -11% |
+| repredict p 0.95 | 5.160 | 15.03 | 19.2 | -22% |
+| repredict p 0.97 | 5.197 | 16.49 | 20.6 | -20% |
+| repredict p 1.0 | 5.279 | 20.27 | 23.66 (T4 loop rerun) | -14% |
+| loop p 0.9 (T4, fp16) | 5.283 | 23.66 | | |
+| loop p 0.9 (RTX 3070, bf16) | 5.253 | 22.63 | | |
+
+The cooled-loop column interpolates the RTX 3070 loop curve (p in {0.82, 0.85, 0.87, 0.9}). Lowering eta barely moves entropy; raising p does. The T4 loop rerun agrees with the 3070 run within n=64 noise. Results: `runs/tuning_colab/out/`.
+
+### Takeaways
+
+- At matched entropy `remdm-repredict` has 11–22% lower Gen PPL than `remdm-loop` at T=1024, at n=64 and at n=2,000 (19.22 against 21.76).
+- At the standard operating point (entropy about 5.25, T=1024, n=2,000), its MAUVE ties `remdm-loop`: 0.568 ± 0.011 against 0.584 ± 0.017.
+- At lower entropy it beats the cooled loop on MAUVE: 0.473 at entropy 5.025 against 0.372 at 5.081.
+- At T=128 it beats entropy-matched MDLM on MAUVE (0.305 against 0.122 at n=2,000). Against `remdm-cap` it leads at n=2,000 (0.305 against 0.190), but is level at n=5,000 (0.093 against 0.086).
+- So the surprisal-weighted allocation lowers Gen PPL at fixed entropy, but it does not raise the best MAUVE that ReMDM reaches.
+
 ## Tuning Your Own MDLM Checkpoint
 
 `model.load_checkpoint()` and `tune.py` accept any local `.safetensors`, `.pt` / `.pth` (`train.py` wrapper or bare state dict), `.ckpt` (PyTorch Lightning with or without EMA), checkpoint directory, or Hugging Face repo ID:
