@@ -1,0 +1,258 @@
+\documentclass[10pt]{article}
+
+\usepackage[vmargin=0.52in,hmargin=0.62in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+
+\definecolor{navy}{HTML}{1D4ED8}
+\definecolor{slate}{HTML}{475569}
+\definecolor{boxbg}{HTML}{F8FAFC}
+\definecolor{accentbg}{HTML}{EFF6FF}
+\definecolor{warmbg}{HTML}{FEF3C7}
+\definecolor{warmbd}{HTML}{B45309}
+
+\setlength{\parskip}{1.8pt}
+\setlength{\parindent}{0pt}
+\setlength{\textfloatsep}{5pt plus 1pt minus 1pt}
+\setlength{\intextsep}{5pt plus 1pt minus 1pt}
+\setlength{\floatsep}{4pt plus 1pt minus 1pt}
+\setlength{\abovecaptionskip}{2.5pt}
+\setlength{\belowcaptionskip}{1.5pt}
+\renewcommand{\topfraction}{0.95}
+\renewcommand{\bottomfraction}{0.9}
+\renewcommand{\textfraction}{0.05}
+
+\makeatletter
+\renewcommand\section{\@startsection{section}{1}{\z@}%
+  {-5pt \@plus -1.5pt \@minus -1pt}{2pt \@plus 0.8pt}%
+  {\normalfont\fontsize{10}{11.5}\selectfont\bfseries\color{black}}}
+\long\def\@makecaption#1#2{%
+  \vskip\abovecaptionskip
+  \sbox\@tempboxa{\footnotesize\textbf{#1:} #2}%
+  \ifdim \wd\@tempboxa >\hsize
+    {\footnotesize\textbf{#1:} #2\par}
+  \else
+    \global \@minipagefalse
+    \hb@xt@\hsize{\hfil\box\@tempboxa\hfil}%
+  \fi
+  \vskip\belowcaptionskip}
+\makeatother
+
+\begin{document}
+\fontsize{9.0}{10.5}\selectfont
+
+% Header block
+\noindent\rule{\textwidth}{1.6pt}
+\vspace{0.12em}
+\begin{center}
+  {\fontsize{12.8}{14.5}\selectfont\bfseries Reproducing and Auditing ReMDM: Remasking Diffusion Language Models,\\
+  Top-$p$ Precision, and Matched-Entropy Evaluation\par}
+  \vspace{0.25em}
+  {\normalsize
+    \textbf{Ahmad Saeed Zaidi} (2023073) \qquad
+    \textbf{Muhammad Rohaan Mirza} (2023495)\par}
+  \vspace{0.1em}
+  {\footnotesize\color{slate}
+    AI-451 Computer Vision (CCP Report) \quad$\cdot$\quad
+    Instructor: Dr.\ Khurram Jadoon \quad$\cdot$\quad
+    December 2026\par}
+\end{center}
+\vspace{-0.15em}
+\noindent\rule{\textwidth}{0.6pt}
+\vspace{0.25em}
+
+\noindent\textbf{Abstract.}
+Masked diffusion language models (MDLMs) generate text by filling in masked tokens over $T$ steps, but they can never correct a token after they place it. ReMDM~[1] lets the sampler mask placed tokens again, with no retraining. We reimplement the model, the losses and the samplers in PyTorch and test ReMDM on the public $169.6\text{M}$-parameter OpenWebText checkpoint with $113{,}400$ generated samples. We confirm the main claim: at $T=1024$, ReMDM scores $0.374\pm0.009$ MAUVE over two seeds against $0.050\pm0.006$ for MDLM ($7.5\times$). The gain is not only an effect of lower entropy. At matched entropy ReMDM still scores $1.66\text{--}2.81\times$ higher, and it wins with $21\%$ fewer network passes. We also find that the official code computes top-$p$ sampling in \texttt{bfloat16}, where the cumulative sum stalls below $0.9$ and the filter switches off on flat distributions. Copying this behavior reproduces the published entropy within $0.012$ nats on all five rows that we tested; correct \texttt{float64} top-$p$ lowers entropy by $0.13\text{--}0.16$ nats and changes the best remasking rate. Finally, we test a sampler that remasks the tokens the model finds most surprising. It lowers generative perplexity by $12\%$ at similar entropy but only ties ReMDM on MAUVE. Three $36.9\text{M}$-parameter models trained from scratch on TinyStories verify our training code.
+
+\section{Introduction}
+Autoregressive (AR) models such as GPT-2 write one token at a time from left to right. Masked diffusion models instead start from a fully masked sequence and fill positions in any order. This allows parallel generation, text infilling between a fixed beginning and end, and a direct trade of compute for quality by changing the number of steps $T$. These properties are useful for document editing, code completion and low-latency drafting. The weakness of MDLM~[2] is that a placed token is final, so early errors stay in the text and extra steps stop helping.
+
+ReMDM~[1] (NeurIPS 2025) adds a remasking step to the sampler and reuses the pretrained MDLM weights. We reproduce its main OpenWebText results and ask two further questions: does the gain survive when entropy and compute are matched, and do the published numbers depend on numerical precision? The gain survives both controls, and the published numbers do depend on \texttt{bfloat16} top-$p$. We also propose and test one new remasking rule (\texttt{remdm-repredict}), and provide a local workbench that shows each token being placed, remasked and revised.
+
+\section{Data}
+We use two English text corpora (Table~\ref{tab:data}). OpenWebText (OWT) provides the human reference text for the pretrained model, and TinyStories is small enough to train on from scratch.
+
+\begin{table}[ht!]
+\centering
+\caption{Datasets, sources, splits, and preprocessing.}
+\label{tab:data}
+\scriptsize
+\setlength{\tabcolsep}{4.0pt}
+\begin{tabular}{@{}lllll@{}}
+\toprule
+Dataset & Source / Domain & Train split & Validation / Test use & Preprocessing \\
+\midrule
+OpenWebText~[3] & Reddit-linked web pages & None (pretrained) & $110{,}473$ blocks; $5{,}000$ as MAUVE reference & GPT-2 BPE ($50{,}257$), $L=1024$ \\
+TinyStories~[4] & GPT-4 short stories & $540.1\text{M}$ tokens & $5.5\text{M}$ tokens; $4{,}096$ blocks scored & Own BPE ($8{,}192$), $L=256$ \\
+Generated text & Our samplers, $31$ jobs & -- & $113{,}400$ samples of $1{,}024$ tokens & Decode, retokenize to score \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Cleaning and preprocessing.} For OWT we follow the official data loader so that our scores are comparable: take the last $100{,}000$ documents, tokenize each document, append an end-of-text token, concatenate in groups of $1{,}000$ documents, drop the remainder, and cut into fixed blocks with boundary tokens at both ends. For TinyStories we split the V2 files on the story separator, strip whitespace, remove empty stories, and train the BPE tokenizer on the training file only, so no validation text reaches the vocabulary. Neither corpus has a separate test split; we tune nothing on the OWT reference blocks except the settings that we report as sweeps.
+
+\section{Methods}
+\textbf{Model and training objective.} The denoiser is a bidirectional Diffusion Transformer~[5] with rotary position embeddings ($12$ blocks, $d=768$, $12$ heads). The forward process masks each token with probability $1-\alpha_t$, and the network learns to predict the original token from the visible context. The training loss is a cross-entropy on masked positions, weighted by the noise level, which bounds the negative log-likelihood. Our port loads the official weights with \texttt{strict=True}.
+
+\textbf{Remasking.} When the sampler moves from noise level $t$ to a lower level $s$, ReMDM masks each placed token again with probability $\sigma_t$ and unmasks each masked token with probability $\big(\alpha_s-(1-\sigma_t)\alpha_t\big)/(1-\alpha_t)$. For any $0\le\sigma_t\le\min\{1,(1-\alpha_s)/\alpha_t\}$ the expected share of visible tokens stays $\alpha_s$: $(1-\sigma_t)\alpha_t+\alpha_s-(1-\sigma_t)\alpha_t=\alpha_s$. The network therefore sees the same masking distribution as in training, which is why no retraining is needed. MDLM is the special case $\sigma_t=0$. Figure~\ref{fig:pipe} shows the full pipeline.
+
+\begin{figure}[ht!]
+\centering
+\begin{tikzpicture}[
+  font=\scriptsize,
+  node distance=0.26cm and 0.36cm,
+  blk/.style={draw=slate!70, fill=boxbg, rounded corners=2pt, align=center, inner sep=3pt, minimum height=0.92cm},
+  frz/.style={draw=navy, fill=accentbg, rounded corners=2pt, align=center, inner sep=3pt, minimum height=0.92cm},
+  ext/.style={draw=warmbd, fill=warmbg, rounded corners=2pt, align=center, inner sep=3pt, minimum height=0.92cm},
+  arr/.style={-{Latex[length=1.7mm]}, semithick, slate!85}
+]
+  \node[blk] (init) {All \texttt{[MASK]}\\$L{=}1024$};
+  \node[frz, right=of init] (dit) {\textbf{Frozen DiT}\\\texttt{mdlm-owt}\\$169.6\text{M}$ params};
+  \node[blk, right=of dit] (topp) {Top-$p$ sampling\\\texttt{fp64} or\\\texttt{bf16}-official};
+  \node[blk, right=of topp] (unm) {Unmask\\some positions};
+  \node[ext, right=of unm] (rem) {\textbf{Remask} ($\sigma_t$)\\\texttt{fb} / \texttt{cap} / \texttt{loop}\\/ \texttt{repredict} (ours)};
+  \node[blk, right=0.62cm of rem] (txt) {Final text\\($n\le 5{,}000$)};
+  \node[blk, right=of txt] (score) {\textbf{Scoring}\\Entropy, Gen PPL,\\MAUVE};
+
+  \draw[arr] (init) -- (dit);
+  \draw[arr] (dit) -- (topp);
+  \draw[arr] (topp) -- (unm);
+  \draw[arr] (unm) -- (rem);
+  \draw[arr] (rem) -- (txt);
+  \draw[arr] (txt) -- (score);
+  \draw[arr] (rem.south) -- ++(0,-0.20) -| node[pos=0.25, below, inner sep=1.5pt] {repeat for $T$ steps} (dit.south);
+\end{tikzpicture}
+\caption{\textbf{Generation and evaluation pipeline.} Blue marks the frozen pretrained denoiser, gray marks fixed sampling and scoring stages, and amber marks the remasking step that separates ReMDM from MDLM.}
+\label{fig:pipe}
+\end{figure}
+
+\textbf{Baselines, alternatives, and course concepts.} The simple baseline is \texttt{mdlm} (no remasking). The alternatives are a left-to-right AR Transformer; the forward-backward corrector \texttt{fb}, with $\sigma_t=(\alpha_s-\alpha_t)/\alpha_t$; \texttt{remdm-cap}, with $\sigma_t=\min\{\eta,(1-\alpha_s)/\alpha_t\}$; and \texttt{remdm-loop}, which holds $90\%$ of tokens visible and remasks at a constant rate $\eta$. As in the paper, we use \texttt{cap} at $T\le512$ and \texttt{loop} at $T=1024$. The project applies these course topics: diffusion models, Transformer attention (DiT), masked modeling, reuse of frozen pretrained weights, and cross-entropy training. From language modeling it adds subword (BPE) tokenization, perplexity, and nucleus (top-$p$) decoding~[7].
+
+\textbf{Our extension.} \texttt{remdm-repredict} keeps the \texttt{loop} schedule and its expected number of remasks but sends them to surprising tokens: $\sigma_i=\mathrm{clip}\big(\eta N\,\mathrm{softmax}(s/\tau)_i,0,1\big)$, where $N$ is the number of placed tokens and $s_i=-\log p_\theta(x_i)$. The surprisal is recorded at placement and refreshed every $16$ steps by masking a random $5\%$ of tokens and predicting them again. It is a variant of existing confidence-based remasking~[8, 9].
+
+\section{Experiments}
+\textbf{Settings and metrics.} Sampling uses top-$p=0.9$, $\eta=0.04$ for \texttt{cap} and $\eta=0.02$ for \texttt{loop}, unless stated. We report unigram entropy (diversity, human text $=5.44$), Gen PPL (perplexity under GPT-2 Large; lower is more fluent) and MAUVE~[6] (similarity to human text; higher is better, mean of three $k$-means seeds). MAUVE changes strongly with sample size, so we compare it only at equal $n$. Sampling ran mainly on Colab L4 and Kaggle T4, and scoring mainly on an RTX~3070. Before the sweeps we checked the port on OWT validation text: perplexity is $23.06$ (published bound $\le23.21$) for MDLM and $17.33$ (published $17.54$) for AR. On a toy problem, every sampler matches a literal port of the official update over $60{,}000$ trajectories (chi-square test).
+
+\begin{table}[ht!]
+\centering
+\caption{Reproduction of ReMDM Table~1 on OpenWebText ($n=5{,}000$). \emph{bf16}: official top-$p$ numerics. \emph{fp64}: correct top-$p$. PPL is Gen PPL. NFE is the number of network passes per sample that our \texttt{fp64} sampler ran.}
+\label{tab:main}
+\scriptsize
+\setlength{\tabcolsep}{5.0pt}
+\begin{tabular}{@{}l rrr | rrr | rrrr@{}}
+\toprule
+& \multicolumn{3}{c|}{\textbf{Paper}~[1]} & \multicolumn{3}{c|}{\textbf{Ours, bf16-official}} & \multicolumn{4}{c}{\textbf{Ours, fp64}} \\
+Method & MAUVE $\uparrow$ & PPL $\downarrow$ & Entropy & MAUVE $\uparrow$ & PPL $\downarrow$ & Entropy & MAUVE $\uparrow$ & PPL $\downarrow$ & Entropy & NFE \\
+\midrule
+Human text & 1.000 & 14.8 & 5.44 & -- & -- & -- & 1.000 & 14.7 & 5.438 & -- \\
+AR, $T=1024$ & 0.760 & 12.1 & 5.22 & -- & -- & -- & 0.700 & 12.0 & 5.206 & 1022 \\
+\midrule
+MDLM, $T=128$ & 0.015 & 61.5 & 5.52 & 0.015 & 60.0 & 5.508 & 0.024 & 42.3 & 5.378 & 128 \\
+FB, $T=128$ & 0.064 & 42.8 & 5.44 & 0.033 & 46.5 & 5.448 & 0.061 & 32.7 & 5.302 & 129 \\
+ReMDM-cap, $T=128$ & 0.057 & 42.5 & 5.43 & 0.049 & 42.5 & 5.426 & \textbf{0.086} & 31.1 & 5.301 & 128 \\
+\midrule
+MDLM, $T=512$ & 0.031 & 53.0 & 5.48 & -- & -- & -- & 0.041 & 37.2 & 5.339 & 443 \\
+FB, $T=512$ & 0.100 & 37.1 & 5.38 & -- & -- & -- & 0.105 & 28.1 & 5.251 & 503 \\
+ReMDM-cap, $T=512$ & 0.350 & 21.1 & 5.21 & -- & -- & -- & \textbf{0.210} & 16.7 & 5.046 & 510 \\
+\midrule
+MDLM, $T=1024$ & 0.042 & 51.3 & 5.46 & 0.031 & 50.8 & 5.454 & 0.044 & 36.2 & 5.320 & 647 \\
+FB, $T=1024$ & 0.133 & 33.8 & 5.35 & -- & -- & -- & 0.087 & 27.5 & 5.233 & 886 \\
+ReMDM-loop, $T=1024$ & 0.403 & 28.6 & 5.38 & 0.362 & 28.8 & 5.374 & \textbf{0.383} & 21.8 & 5.245 & 955 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[ht!]
+  \centering
+  \includegraphics[width=0.74\textwidth]{figures/fig1_table1.pdf}
+  \caption{\textbf{Reproduction and precision audit ($n=5{,}000$).} (a)~MAUVE; whiskers show the range over two seeds. (b)~Our \texttt{bf16} runs land on or near the paper; correct \texttt{fp64} top-$p$ lowers entropy and Gen PPL on every diffusion row.}
+  \label{fig:t1}
+\end{figure}
+
+\textbf{Reproduction and the precision finding.} Table~\ref{tab:main} and Figure~\ref{fig:t1} confirm that ReMDM beats MDLM at every $T$. A second full seed at $T=1024$ gives mean MAUVE of $0.050\pm0.006$ (MDLM), $0.103\pm0.016$ (FB) and $0.374\pm0.009$ (ReMDM). Our first \texttt{fp64} runs had lower entropy and perplexity than the paper. The cause is in the official sampler: on flat early-step distributions, small probabilities round to zero against the running \texttt{bf16} sum, which stalls at $0.78\text{--}0.85$. The sum never reaches $0.9$, so top-$p$ keeps the full vocabulary. With this behavior copied, all five rows match the paper's entropy within $0.012$ nats, and all except \texttt{fb} match Gen PPL within $1.5$. The \texttt{fb} row also misses in MAUVE ($0.033$ vs.\ $0.064$), and the released code does not explain that gap.
+
+\begin{table}[ht!]
+\centering
+\caption{Matched-entropy ablations ($n=2{,}000$, \texttt{fp64}). Left: remasking on (ReMDM) or off (MDLM, interpolated over $p\in\{0.80,0.85,0.90\}$ to the same entropy). Right: our \texttt{remdm-repredict} against the nearest measured baselines.}
+\label{tab:matched}
+\scriptsize
+\setlength{\tabcolsep}{3.6pt}
+\begin{tabular}[t]{@{}l r rr r rr@{}}
+\toprule
+& & \multicolumn{2}{c}{MAUVE $\uparrow$} & & \multicolumn{2}{c}{Gen PPL $\downarrow$} \\
+ReMDM setting & Entropy & On & Off & Ratio & On & Off \\
+\midrule
+\texttt{cap} $T{=}128$, $\eta{=}0.04$ & 5.303 & \textbf{0.190} & 0.115 & $1.66\times$ & 31.1 & 35.3 \\
+\texttt{cap} $T{=}512$, $\eta{=}0.01$ & 5.248 & \textbf{0.393} & 0.163 & $2.41\times$ & 25.2 & 30.7 \\
+\texttt{cap} $T{=}512$, $\eta{=}0.02$ & 5.167 & \textbf{0.444} & 0.181 & $2.45\times$ & 20.5 & 25.3 \\
+\texttt{cap} $T{=}512$, $\eta{=}0.04$ & 5.042 & \textbf{0.322} & 0.146 & $2.21\times$ & 16.5 & 19.9 \\
+\texttt{loop} $T{=}1024$, $\eta{=}0.02$ & 5.245 & \textbf{0.584} & 0.207 & $2.81\times$ & 21.8 & 30.7 \\
+\bottomrule
+\end{tabular}
+\hfill
+\begin{tabular}[t]{@{}l rrr@{}}
+\toprule
+& & & \\
+Sampler & Entropy & PPL & MAUVE \\
+\midrule
+$T{=}128$ \texttt{mdlm}, $p{=}0.85$ & 5.246 & 30.1 & 0.122 \\
+$T{=}128$ \texttt{repredict} & 5.261 & 23.5 & \textbf{0.305} \\
+$T{=}1024$ \texttt{loop}, $p{=}0.9$ & 5.245 & 21.8 & \textbf{0.584} \\
+$T{=}1024$ \texttt{repredict}, $p{=}1.0$ & 5.272 & 19.2 & 0.568 \\
+$T{=}1024$ \texttt{repredict}, $p{=}0.9$ & 5.025 & 11.4 & 0.473 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[ht!]
+  \centering
+  \includegraphics[width=0.74\textwidth]{figures/fig2_matched_nfe.pdf}
+  \caption{\textbf{Entropy and compute controls.} (a)~Each ReMDM setting lies above the MDLM top-$p$ curve of the same $T$. (b)~Extra network passes do not explain the gain: MDLM at $T=2048$ stays far below ReMDM at $T=1024$.}
+  \label{fig:matched}
+\end{figure}
+
+\textbf{Is the gain only lower entropy or more compute?} Remasking lowers entropy, and a tighter top-$p$ alone also raises MDLM's MAUVE, so the raw comparison is not fair. At matched entropy (Table~\ref{tab:matched}, left) ReMDM still wins at every setting. It also wins with less compute (Figure~\ref{fig:matched}): \texttt{cap} at $T=512$ uses $508$ network passes and scores $0.444$, while MDLM at $T=1024$ uses $647$ passes and scores $0.278$ at nearly the same entropy. With correct top-$p$ the best rate at $T=512$ is $\eta=0.02$, half the value in the paper.
+
+\textbf{Remasking surprising tokens.} In $500$ OWT blocks with $5\%$ of tokens replaced at random, re-prediction finds the wrong tokens with $0.993$ AUROC, against $0.925$ for confidence recorded at placement and $0.789$ for raw outputs on unmasked tokens. The sampler built on this signal beats MDLM clearly at $T=128$. At $T=1024$ it lowers Gen PPL by $12\%$ against \texttt{loop}, but MAUVE is a tie ($0.568\pm0.011$ vs.\ $0.584\pm0.017$). Switching the re-prediction probes off changes Gen PPL at $T=128$ only from $24.4$ to $24.9$ ($n=64$), so most of the gain comes from the surprisal recorded at placement.
+
+\textbf{Training from scratch.} We trained three $36.9\text{M}$-parameter models on TinyStories for $45{,}000$ steps on Kaggle T4 (batch $64$, AdamW, learning rate $3\times10^{-4}$, $2{,}500$ warmup steps, EMA $0.9999$). Validation perplexity is $5.890$ (continuous time), $5.913$ (discrete time) and $5.882$ (discrete time, no carry-over of visible tokens). Removing carry-over costs $1.76\times$ the training time for no clear gain.
+
+\textbf{Failure modes.}
+(1)~\emph{Locked-in errors:} for one prompt, MDLM writes ``\emph{They surprised what they found}'' and cannot repair it; \texttt{loop} makes $1{,}171$ remasks on the same seed and revises, for example, ``random'' to ``latent''.
+(2)~\emph{Too much remasking:} at $T=512$, raising $\eta$ from $0.02$ to $0.04$ cuts entropy to $5.04$ and MAUVE from $0.444$ to $0.322$; the text is fluent but its vocabulary is much narrower than in human text ($5.44$).
+(3)~\emph{FB saturation:} \texttt{fb} remasks each token about once in total for any $T$, so its Gen PPL barely moves from $T=512$ to $T=1024$ ($28.1$ to $27.5$).
+(4)~\emph{Entity mixing:} when the small TinyStories model fills the middle of a story about a fox and a bird, MDLM introduces a wolf and a rabbit, and ReMDM makes the fox fly.
+
+\section{Conclusion}
+ReMDM's main claim holds in our reproduction: remasking improves a pretrained masked diffusion model without retraining, by $7.5\times$ in MAUVE at $T=1024$ and by $1.66\text{--}2.81\times$ at matched entropy. ReMDM still trails the AR baseline ($0.383$ vs.\ $0.700$). We learned that a rounding error inside a sampler can change published metrics, that MAUVE needs equal sample sizes, and that fluency gains do not imply a closer match to human text. We did not run $T=4096$ or retrain the OWT model, and each \texttt{remdm-repredict} result uses one seed. With more time we would add seeds for that sampler, tune $\eta$ separately for each $T$ under correct top-$p$, and test on a second pretrained checkpoint.
+
+\section{AI Assistance and Ownership}
+This project was AI-assisted: we used Claude and DeepSeek for code scaffolding, initial unit-test drafts, Matplotlib figure styling, debugging discussions, and report drafting. We ran all data preparation, GPU sampling, training, and scoring on our own machines and accounts, and we checked the results against published numbers, a second seed, and our test suite ($88$ passing \texttt{pytest} tests). Rohaan led the model port, samplers, first-seed runs, scoring and TinyStories training; Ahmad led the second-seed runs, the corruption diagnostic, \texttt{remdm-repredict} and its tuning, and the workbench upgrades.
+
+\textbf{Rejected AI suggestion and before/after impact.} Our first \texttt{fp64} runs did not match the paper, and we suspected numerical precision. An AI-written check ran \texttt{torch.cumsum} in \texttt{bf16} on a single 1-D probability vector. The sum reached $1.0$, and the AI concluded that precision was not the cause. We rejected that conclusion after a code audit showed that the official tensor has shape $(1,1024,50258)$, for which PyTorch uses a different GPU routine. Repeated with that shape, the sum stalled at $0.78\text{--}0.85$. We then wrote \texttt{nucleus\_official\_bf16}, which always pads to $1{,}024$ rows, and generated new samples. For MDLM at $T=128$ ($n=5{,}000$), entropy changed from \textbf{5.378 to 5.508} (paper $5.52$), Gen PPL from \textbf{42.3 to 60.0} (paper $61.5$), and MAUVE from \textbf{0.024 to 0.015} (paper $0.015$).
+
+\vspace{3pt}
+\noindent\textbf{References.}
+{\scriptsize
+[1]~G.~Wang et~al., \emph{Remasking Discrete Diffusion Models with Inference-Time Scaling}, NeurIPS 2025.
+[2]~S.~Sahoo et~al., \emph{Simple and Effective Masked Diffusion Language Models}, NeurIPS 2024.
+[3]~A.~Gokaslan and V.~Cohen, \emph{OpenWebText Corpus}, 2019.
+[4]~R.~Eldan and Y.~Li, \emph{TinyStories: How Small Can Language Models Be and Still Speak Coherent English?}, 2023.
+[5]~W.~Peebles and S.~Xie, \emph{Scalable Diffusion Models with Transformers}, ICCV 2023.
+[6]~K.~Pillutla et~al., \emph{MAUVE: Measuring the Gap Between Neural Text and Human Text using Divergence Frontiers}, NeurIPS 2021.
+[7]~A.~Holtzman et~al., \emph{The Curious Case of Neural Text Degeneration}, ICLR 2020.
+[8]~L.~Yao, \emph{Remask, Don't Replace: Token-to-Mask Refinement in Diffusion Language Models}, arXiv:2604.18738, 2026.
+[9]~Y.~Wu et~al., \emph{CoDR: Training-Free Confidence-Drift Remasking for Diffusion Language Models}, arXiv:2610.08833, 2026.
+}
+
+\end{document}
